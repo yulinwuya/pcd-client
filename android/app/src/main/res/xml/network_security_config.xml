@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Disallow cleartext traffic globally; SFTP runs over SSH2 TCP. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Allow cleartext ONLY to the in-process loopback HTTP Range proxy. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

@@ -1,0 +1,26 @@
+[package]
+name = "pcd_pqc_core"
+version = "1.2.0"
+edition = "2021"
+license = "Proprietary"
+description = "Post-quantum TLS 1.3 (X25519MLKEM768) transport, SPKI pinning, and Ed25519 + ML-DSA-65 authentication core for personal private cloud drive."
+
+[lib]
+name = "pcd_pqc_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "ring-io", "ring-sig-verify"] }
+base64 = "=0.22.1"
+hex = "=0.4.3"
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

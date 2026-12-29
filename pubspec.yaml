@@ -1,0 +1,38 @@
+name: sftp_cloud_drive
+description: Personal private SFTP cloud drive client powered by SSH2 Ed25519 public-key authentication.
+publish_to: 'none'
+version: 1.3.0+2300
+
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  connectivity_plus: ^7.3.2
+  crypto: ^3.0.8
+  cryptography: ^2.9.0
+  dartssh2: ^4.5.0
+  device_info_plus: ^13.3.0
+  file_picker: ^13.6.3
+  flutter_markdown_plus: ^1.1.0
+  flutter_riverpod: ^3.5.0
+  flutter_secure_storage: ^11.2.0
+  material_ui: ^1.14.0
+  mime: ^2.1.0
+  path: ^1.9.1
+  path_provider: ^2.1.7
+  qr: ^4.0.1
+  shared_preferences: ^2.5.6
+  video_player: ^2.14.1
+  archive: ^4.8.1
+  xml: ^7.4.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

@@ -1,0 +1,53 @@
+# Flutter / Dart build artifacts and IDE files
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+coverage/
+*.iml
+*.ipr
+*.iws
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Android / Gradle generated caches
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/captures/
+android/gradlew
+android/gradlew.bat
+android/key.properties
+*.jks
+*.keystore
+
+# Sensitive local keys and binaries (never commit keys, env files, or build outputs)
+*.pem
+*.p12
+*.pfx
+*.key
+.env
+.env.*
+!.env.example
+*.env
+*.so
+*.so.zip
+*.apk
+*.aab
+*.pcap
+*.clienthello.bin
+rust_core/target/
+android/app/src/main/jniLibs/
+key.properties
+id_ed25519
+id_ed25519_*
+!test/fixtures/*.example
+
+# Generated plugin registrants
+.flutter-plugins
+.flutter-plugins-dependencies
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java

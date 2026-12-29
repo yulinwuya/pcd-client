@@ -47,7 +47,12 @@ final class _FakeSecurityBridge implements DeviceSecurityBridge {
   }
 
   @override
-  Future<QrScanOutcome> scanQrCode() async => nextScanOutcome;
+  Future<QrScanOutcome> scanQrCode({
+    String? title,
+    String? hint,
+    String? pasteButtonText,
+  }) async =>
+      nextScanOutcome;
 
   @override
   Future<void> copySensitiveText(

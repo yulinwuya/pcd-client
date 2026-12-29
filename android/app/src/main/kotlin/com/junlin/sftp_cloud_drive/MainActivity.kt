@@ -337,11 +337,19 @@ class MainActivity : FlutterActivity() {
                     }
                     pendingQrResult = result
                     try {
+                        val scanIntent = Intent(this, QrScannerActivity::class.java).apply {
+                            call.argument<String>("title")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                putExtra(QrScannerActivity.EXTRA_TITLE, it)
+                            }
+                            call.argument<String>("hint")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                putExtra(QrScannerActivity.EXTRA_HINT, it)
+                            }
+                            call.argument<String>("pasteButtonText")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                putExtra(QrScannerActivity.EXTRA_PASTE_BUTTON_TEXT, it)
+                            }
+                        }
                         @Suppress("DEPRECATION")
-                        startActivityForResult(
-                            Intent(this, QrScannerActivity::class.java),
-                            qrScanRequestCode,
-                        )
+                        startActivityForResult(scanIntent, qrScanRequestCode)
                     } catch (err: Exception) {
                         pendingQrResult = null
                         result.error("SCANNER_UNAVAILABLE", err.message ?: "Cannot launch scanner", null)

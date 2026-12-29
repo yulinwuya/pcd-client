@@ -16,7 +16,11 @@ final class QrScanOutcome {
 /// Platform facade for Android `FLAG_SECURE`, offline QR scan, and sensitive clipboard writes.
 abstract interface class DeviceSecurityBridge {
   Future<void> setFlagSecure(bool enabled);
-  Future<QrScanOutcome> scanQrCode();
+  Future<QrScanOutcome> scanQrCode({
+    String? title,
+    String? hint,
+    String? pasteButtonText,
+  });
   Future<void> copySensitiveText(String text, {String label = 'pairing_link'});
 }
 
@@ -35,9 +39,20 @@ final class MethodChannelDeviceSecurityBridge implements DeviceSecurityBridge {
   }
 
   @override
-  Future<QrScanOutcome> scanQrCode() async {
+  Future<QrScanOutcome> scanQrCode({
+    String? title,
+    String? hint,
+    String? pasteButtonText,
+  }) async {
     try {
-      final res = await _channel.invokeMapMethod<String, dynamic>('scanQrCode');
+      final args = <String, String>{
+        'title': ?title,
+        'hint': ?hint,
+        'pasteButtonText': ?pasteButtonText,
+      };
+      final res = args.isEmpty
+          ? await _channel.invokeMapMethod<String, dynamic>('scanQrCode')
+          : await _channel.invokeMapMethod<String, dynamic>('scanQrCode', args);
       return switch (res?['status'] as String?) {
         'ok' when res?['value'] is String && (res!['value'] as String).isNotEmpty =>
           QrScanOutcome.scanned(res['value'] as String),

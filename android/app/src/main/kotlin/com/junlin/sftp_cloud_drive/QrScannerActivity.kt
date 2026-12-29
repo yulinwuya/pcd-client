@@ -41,7 +41,13 @@ class QrScannerActivity : ComponentActivity() {
     companion object {
         const val EXTRA_QR_TEXT = "qr_text"
         const val EXTRA_PASTE_FALLBACK = "paste_fallback"
+        const val EXTRA_TITLE = "extra_title"
+        const val EXTRA_HINT = "extra_hint"
+        const val EXTRA_PASTE_BUTTON_TEXT = "extra_paste_button_text"
         const val RESULT_PASTE_FALLBACK = RESULT_FIRST_USER + 1
+        private const val DEFAULT_TITLE = "扫码接入网盘"
+        private const val DEFAULT_HINT = "请将取景框对准另一台设备上的配对二维码"
+        private const val DEFAULT_PASTE_BUTTON_TEXT = "改为粘贴配对链接"
     }
 
     private val analyzerExecutor = Executors.newSingleThreadExecutor()
@@ -51,20 +57,32 @@ class QrScannerActivity : ComponentActivity() {
     private lateinit var torchButton: Button
     private var activeCamera: Camera? = null
     private var torchEnabled = false
+    private var pasteActionLabel: String = "粘贴配对链接"
     private val reader = MultiFormatReader().apply {
         setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE), DecodeHintType.TRY_HARDER to true))
     }
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCamera() else statusText.text = "未获得相机权限，请在系统设置中授权，或点击下方「粘贴配对链接」"
+        if (granted) {
+            startCamera()
+        } else {
+            statusText.text = "未获得相机权限，请在系统设置中授权，或点击下方「$pasteActionLabel」"
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        setContentView(buildLayout())
+        val rawPasteText = intent.getStringExtra(EXTRA_PASTE_BUTTON_TEXT)?.trim()
+        val hasCustomPaste = !rawPasteText.isNullOrEmpty()
+        pasteActionLabel = if (hasCustomPaste) rawPasteText!!.removePrefix("改为") else "粘贴配对链接"
+        setContentView(buildLayout(
+            titleText = intent.getStringExtra(EXTRA_TITLE)?.trim().takeUnless { it.isNullOrEmpty() } ?: DEFAULT_TITLE,
+            hintText = intent.getStringExtra(EXTRA_HINT)?.trim().takeUnless { it.isNullOrEmpty() } ?: DEFAULT_HINT,
+            pasteButtonText = if (hasCustomPaste) rawPasteText!! else DEFAULT_PASTE_BUTTON_TEXT,
+        ))
         when {
             !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ->
-                statusText.text = "当前设备无可用摄像头，请点击下方「粘贴配对链接」"
+                statusText.text = "当前设备无可用摄像头，请点击下方「$pasteActionLabel」"
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED ->
                 startCamera()
             else -> permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -74,7 +92,11 @@ class QrScannerActivity : ComponentActivity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun buildLayout(): View {
+    private fun buildLayout(
+        titleText: String,
+        hintText: String,
+        pasteButtonText: String,
+    ): View {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         previewView = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
         root.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -89,7 +111,7 @@ class QrScannerActivity : ComponentActivity() {
             setOnClickListener { setResult(RESULT_CANCELED); finish() }
         }
         val title = TextView(this).apply {
-            text = "扫码接入网盘"; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            text = titleText; setTextColor(Color.WHITE); gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
         }
         torchButton = Button(this).apply {
@@ -112,11 +134,11 @@ class QrScannerActivity : ComponentActivity() {
         root.addView(topBar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
 
         statusText = TextView(this).apply {
-            text = "请将取景框对准另一台设备上的配对二维码"; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            text = hintText; setTextColor(Color.WHITE); gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         }
         val pasteBtn = Button(this).apply {
-            text = "改为粘贴配对链接"; setTextColor(Color.WHITE); setPadding(dp(24), dp(10), dp(24), dp(10))
+            text = pasteButtonText; setTextColor(Color.WHITE); setPadding(dp(24), dp(10), dp(24), dp(10))
             background = GradientDrawable().apply { setColor(Color.parseColor("#33FFFFFF")); cornerRadius = dp(12).toFloat() }
             setOnClickListener { setResult(RESULT_PASTE_FALLBACK, Intent().putExtra(EXTRA_PASTE_FALLBACK, true)); finish() }
         }
@@ -144,7 +166,7 @@ class QrScannerActivity : ComponentActivity() {
                 activeCamera = cam
                 if (cam.cameraInfo.hasFlashUnit()) torchButton.visibility = View.VISIBLE
             } catch (_: Exception) {
-                statusText.text = "无法打开摄像头，请点击下方「粘贴配对链接」"
+                statusText.text = "无法打开摄像头，请点击下方「$pasteActionLabel」"
             }
         }, ContextCompat.getMainExecutor(this))
     }

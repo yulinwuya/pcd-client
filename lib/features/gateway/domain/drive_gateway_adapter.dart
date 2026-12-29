@@ -171,12 +171,18 @@ abstract interface class DriveGatewayAdapter {
   Future<List<ShareLinkRecord>> listShares();
   Future<void> revokeShare(String shareId);
 
-  // ---- Peer device keys (`/drive/v1/keys`) ----
-  Future<List<DeviceKeyRecord>> listDeviceKeys();
+  // ---- Peer device keys & web keys (`/drive/v1/keys`) ----
+  Future<List<DeviceKeyRecord>> listDeviceKeys({bool includeWeb = false});
   Future<DeviceKeyRecord> addDeviceKey({
     required String keyLabel,
     required String ed25519PubB64,
     required String mldsa65PubB64,
+  });
+  Future<DeviceKeyRecord> addWebKey({
+    required String keyLabel,
+    required String ed25519PubB64,
+    required String scope,
+    required String ttlMode,
   });
   Future<void> deleteDeviceKey(String keyId);
 }

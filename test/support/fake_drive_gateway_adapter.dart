@@ -737,10 +737,18 @@ class FakeDriveGatewayAdapter implements DriveGatewayAdapter {
     shares.removeWhere((s) => s.shareId == shareId);
   }
 
+  final List<Map<String, String>> addedWebKeys = <Map<String, String>>[];
+  final List<bool> listDeviceKeysIncludeWebCalls = <bool>[];
+  Object? addWebKeyError;
+
   @override
-  Future<List<DeviceKeyRecord>> listDeviceKeys() async {
+  Future<List<DeviceKeyRecord>> listDeviceKeys({bool includeWeb = false}) async {
     if (listKeysError != null) throw listKeysError!;
-    return List<DeviceKeyRecord>.unmodifiable(deviceKeys);
+    listDeviceKeysIncludeWebCalls.add(includeWeb);
+    final items = includeWeb
+        ? deviceKeys
+        : deviceKeys.where((k) => !k.isWebKey);
+    return List<DeviceKeyRecord>.unmodifiable(items);
   }
 
   @override
@@ -765,6 +773,50 @@ class FakeDriveGatewayAdapter implements DriveGatewayAdapter {
       ed25519PubB64: ed25519PubB64,
       mldsa65PubB64: mldsa65PubB64,
       createdUnixMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    deviceKeys.add(rec);
+    return rec;
+  }
+
+  @override
+  Future<DeviceKeyRecord> addWebKey({
+    required String keyLabel,
+    required String ed25519PubB64,
+    required String scope,
+    required String ttlMode,
+  }) async {
+    if (addWebKeyError != null) throw addWebKeyError!;
+    final ed = decodeStrictBase64WithLength(ed25519PubB64, kEd25519PubKeyBytes);
+    if (ed == null) {
+      throw const FormatException('Invalid Ed25519 public key encoding');
+    }
+    if (scope != kWebUploadKeyScope && scope != kWebRwKeyScope) {
+      throw FormatException('Invalid web key scope: $scope');
+    }
+    if (ttlMode != kSingleKeyTtlMode && ttlMode != kPersistentKeyTtlMode) {
+      throw FormatException('Invalid web key ttlMode: $ttlMode');
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final keyId = computeWebKeyId(ed25519PubRaw: ed);
+    addedWebKeys.add(<String, String>{
+      'key_kind': kWebEd25519KeyKind,
+      'key_label': keyLabel,
+      'ed25519_pub': ed25519PubB64,
+      'scope': scope,
+      'ttl_mode': ttlMode,
+    });
+    final rec = DeviceKeyRecord(
+      keyId: keyId,
+      keyLabel: keyLabel,
+      ed25519PubB64: ed25519PubB64,
+      mldsa65PubB64: null,
+      createdUnixMs: nowMs,
+      keyKind: kWebEd25519KeyKind,
+      scope: scope,
+      ttlMode: ttlMode,
+      expiresUnixMs: ttlMode == kSingleKeyTtlMode
+          ? nowMs + const Duration(hours: 12).inMilliseconds
+          : 0,
     );
     deviceKeys.add(rec);
     return rec;

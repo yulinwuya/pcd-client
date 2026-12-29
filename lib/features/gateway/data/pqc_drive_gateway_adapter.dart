@@ -2501,9 +2501,108 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   Future<void> revokeShare(String shareId) =>
       _idRequest('DELETE', '/drive/v1/shares', shareId, 'shareId', '吊销分享外链');
 
+  /// Parses `GET /drive/v1/keys` response records and strictly excludes web keys
+  /// when [includeWeb] is `false` so legacy device pairing never mistakes a web
+  /// key for a newly joined peer device.
+  @visibleForTesting
+  static List<DeviceKeyRecord> parseDeviceKeysListResponse(
+    List<dynamic> raw, {
+    required bool includeWeb,
+  }) {
+    final parsed = <DeviceKeyRecord>[];
+    for (final item in raw) {
+      if (item is! Map<String, dynamic>) {
+        throw const FormatException('Malformed device key item in keys response');
+      }
+      if (!includeWeb && item['key_kind'] == kWebEd25519KeyKind) {
+        continue;
+      }
+      final rec = DeviceKeyRecord.fromJson(item);
+      if (includeWeb || !rec.isWebKey) {
+        parsed.add(rec);
+      }
+    }
+    return List<DeviceKeyRecord>.unmodifiable(parsed);
+  }
+
+  /// Strictly validates the complete `POST /drive/v1/keys` receipt for a newly
+  /// authorized `web_ed25519` key (fail-closed: zero default substitution).
+  @visibleForTesting
+  static DeviceKeyRecord parseAddWebKeyResponse(
+    Map<String, dynamic> json, {
+    required String expectedEd25519PubB64,
+    required String expectedScope,
+    required String expectedTtlMode,
+  }) {
+    final keyId = json['key_id'];
+    final label = json['key_label'];
+    final created = json['created_unix_ms'];
+    final echoedKind = json['key_kind'];
+    final echoedScope = json['scope'];
+    final echoedTtl = json['ttl_mode'];
+    final echoedEd = json['ed25519_pub'];
+    final echoedMl = json['mldsa65_pub'];
+    final expiresRaw = json['expires_unix_ms'];
+    if (keyId is! String ||
+        label is! String ||
+        created is! int ||
+        !isValidPositiveUnixMs(created)) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（基础字段缺失或越界）');
+    }
+    if (echoedKind is! String || echoedKind != kWebEd25519KeyKind) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（key_kind 缺失或不匹配）');
+    }
+    if (echoedScope is! String || echoedScope != expectedScope) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（scope 缺失或不匹配）');
+    }
+    if (echoedTtl is! String || echoedTtl != expectedTtlMode) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（ttl_mode 缺失或不匹配）');
+    }
+    if (expiresRaw is! int) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（expires_unix_ms 缺失或类型非法）');
+    }
+    if (expectedTtlMode == kSingleKeyTtlMode) {
+      if (!isValidSingleWebKeyExpiry(
+        createdUnixMs: created,
+        expiresUnixMs: expiresRaw,
+      )) {
+        throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（single 过期时间非法或超出 12 小时）');
+      }
+    } else if (expiresRaw != 0) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（persistent 过期时间须为 0）');
+    }
+    if ((echoedEd != null && echoedEd != expectedEd25519PubB64) ||
+        (echoedMl != null && echoedMl != '')) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（公钥回显不匹配）');
+    }
+    if (!verifyWebKeyIdMatchesPub(
+      declaredKeyId: keyId,
+      ed25519PubB64: expectedEd25519PubB64,
+    )) {
+      throw const FormatException('授权回执校验失败，请刷新密钥列表核实授权状态（key_id 与公钥不匹配）');
+    }
+    return DeviceKeyRecord(
+      keyId: keyId,
+      keyLabel: label,
+      ed25519PubB64: expectedEd25519PubB64,
+      mldsa65PubB64: null,
+      createdUnixMs: created,
+      keyKind: kWebEd25519KeyKind,
+      scope: echoedScope,
+      ttlMode: echoedTtl,
+      expiresUnixMs: expiresRaw,
+    );
+  }
+
   @override
-  Future<List<DeviceKeyRecord>> listDeviceKeys() =>
-      _listJson('/drive/v1/keys', 'keys', '查询授权设备密钥', DeviceKeyRecord.fromJson);
+  Future<List<DeviceKeyRecord>> listDeviceKeys({bool includeWeb = false}) async {
+    final path = includeWeb ? '/drive/v1/keys?include_web=1' : '/drive/v1/keys';
+    final resp = await _sendJson(method: 'GET', path: path);
+    _ensureStatus(resp, const <int>{200}, '查询授权设备密钥');
+    final raw = resp.bodyJson['keys'];
+    if (raw is! List) throw FormatException('Malformed $path payload');
+    return parseDeviceKeysListResponse(raw, includeWeb: includeWeb);
+  }
 
   @override
   Future<DeviceKeyRecord> addDeviceKey({required String keyLabel, required String ed25519PubB64, required String mldsa65PubB64}) async {
@@ -2514,13 +2613,56 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     _ensureStatus(resp, const <int>{200, 201}, '新增授权设备密钥');
     final json = resp.bodyJson;
     final keyId = json['key_id'], label = json['key_label'], created = json['created_unix_ms'];
-    if (keyId is! String || label is! String || created is! int) {
+    if (keyId is! String ||
+        label is! String ||
+        created is! int ||
+        !isValidPositiveUnixMs(created)) {
       throw const FormatException('Malformed addDeviceKey response');
     }
     if (!verifyDeviceKeyIdMatchesPubs(declaredKeyId: keyId, ed25519PubB64: ed25519PubB64, mldsa65PubB64: mldsa65PubB64)) {
       throw const FormatException('addDeviceKey response key_id does not match submitted public keys');
     }
     return DeviceKeyRecord(keyId: keyId, keyLabel: label, ed25519PubB64: ed25519PubB64, mldsa65PubB64: mldsa65PubB64, createdUnixMs: created);
+  }
+
+  @override
+  Future<DeviceKeyRecord> addWebKey({
+    required String keyLabel,
+    required String ed25519PubB64,
+    required String scope,
+    required String ttlMode,
+  }) async {
+    final trimmedLabel = keyLabel.trim();
+    if (trimmedLabel.isEmpty) {
+      throw const FormatException('网页备注名称不能为空');
+    }
+    if (decodeStrictBase64WithLength(ed25519PubB64, kEd25519PubKeyBytes) == null) {
+      throw const FormatException('网页 Ed25519 公钥格式无效（必须为 44 位标准 Base64）');
+    }
+    if (scope != kWebUploadKeyScope && scope != kWebRwKeyScope) {
+      throw FormatException('非法的网页访问权限：$scope');
+    }
+    if (ttlMode != kSingleKeyTtlMode && ttlMode != kPersistentKeyTtlMode) {
+      throw FormatException('非法的网页有效期限模式：$ttlMode');
+    }
+    final resp = await _sendJson(
+      method: 'POST',
+      path: '/drive/v1/keys',
+      jsonBody: <String, String>{
+        'key_kind': kWebEd25519KeyKind,
+        'key_label': trimmedLabel,
+        'ed25519_pub': ed25519PubB64,
+        'scope': scope,
+        'ttl_mode': ttlMode,
+      },
+    );
+    _ensureStatus(resp, const <int>{200, 201}, '授权网页登录密钥');
+    return parseAddWebKeyResponse(
+      resp.bodyJson,
+      expectedEd25519PubB64: ed25519PubB64,
+      expectedScope: scope,
+      expectedTtlMode: ttlMode,
+    );
   }
 
   @override

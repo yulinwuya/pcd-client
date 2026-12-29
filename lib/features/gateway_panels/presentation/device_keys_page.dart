@@ -10,7 +10,27 @@ import 'package:sftp_cloud_drive/core/utils/byte_format.dart';
 import 'package:sftp_cloud_drive/features/auth_keys/domain/pqc_key_export.dart';
 import 'package:sftp_cloud_drive/features/connection/application/connection_controller.dart';
 import 'package:sftp_cloud_drive/features/pairing/presentation/pair_device_sheet.dart';
+import 'package:sftp_cloud_drive/features/pairing/presentation/web_login_flow.dart';
 import 'package:sftp_cloud_drive/features/pairing/presentation/widgets/rotate_own_key_dialog.dart';
+
+/// Formats expiration and remaining time for a single-use web session key.
+String formatWebKeyExpiryText(int expiresUnixMs, DateTime now) {
+  if (!isValidPositiveUnixMs(expiresUnixMs)) {
+    return '到期时间：异常（建议吊销）';
+  }
+  final expiresAt = DateTime.fromMillisecondsSinceEpoch(expiresUnixMs);
+  final remaining = expiresAt.difference(now);
+  if (remaining.isNegative || remaining == Duration.zero) {
+    return '到期时间：${formatDateTime(expiresAt)}（已到期）';
+  }
+  final totalMinutes = remaining.inMinutes;
+  final hours = totalMinutes ~/ 60;
+  final minutes = totalMinutes % 60;
+  final remainLabel = hours > 0
+      ? (minutes > 0 ? '剩余 $hours 小时 $minutes 分钟' : '剩余 $hours 小时')
+      : (minutes > 0 ? '剩余 $minutes 分钟' : '剩余不足 1 分钟');
+  return '到期时间：${formatDateTime(expiresAt)}（$remainLabel）';
+}
 
 /// Peer device key management panel.
 ///
@@ -91,7 +111,7 @@ class _DeviceKeysPageState extends ConsumerState<DeviceKeysPage> {
       _error = null;
     });
     try {
-      final list = await gateway.listDeviceKeys();
+      final list = await gateway.listDeviceKeys(includeWeb: true);
       if (!mounted) return;
       final now = ref.read(driveGatewayAdapterProvider).routeSnapshot;
       if (reqId != _reqSeq ||
@@ -143,16 +163,25 @@ class _DeviceKeysPageState extends ConsumerState<DeviceKeysPage> {
   }
 
   Future<void> _confirmAndDeleteKey(DeviceKeyRecord record, bool isSelf) async {
-    final isLast = _keys.length == 1;
-    final warnings = <String>[
-      '删除后「${record.keyLabel}」（${record.keyId}）将立即失去访问权限。',
-      if (isSelf) '这是当前设备使用的密钥，删除后本机连接会立刻失效。',
-      if (isLast) '这是服务端当前最后一把密钥，删除后需通过主机 SSH 重新登记新密钥。',
-    ];
+    final isWeb = record.isWebKey;
+    final isLastAppKey =
+        !isWeb && _keys.where((k) => !k.isWebKey).length == 1;
+    final warnings = isWeb
+        ? <String>[
+            '吊销后网页端「${record.keyLabel}」（${record.keyId}）将立即失效并断开访问。',
+          ]
+        : <String>[
+            '删除后「${record.keyLabel}」（${record.keyId}）将立即失去访问权限。',
+            if (isSelf) '这是当前设备使用的密钥，删除后本机连接会立刻失效。',
+            if (isLastAppKey) '这是服务端当前最后一把密钥，删除后需通过主机 SSH 重新登记新密钥。',
+          ];
+    final gatewaySnapshot = ref.read(driveGatewayAdapterProvider);
+    final startIdentity = gatewaySnapshot.routeSnapshot.identityKey;
+    final startSpki = gatewaySnapshot.activeChannel?.verifiedSpkiSha256;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('确认删除设备密钥？'),
+        title: Text(isWeb ? '确认吊销网页密钥？' : '确认删除设备密钥？'),
         content: Text(warnings.join('\n\n')),
         actions: <Widget>[
           TextButton(
@@ -166,18 +195,26 @@ class _DeviceKeysPageState extends ConsumerState<DeviceKeysPage> {
               foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认删除'),
+            child: Text(isWeb ? '确认吊销' : '确认删除'),
           ),
         ],
       ),
     );
     if (confirmed != true || !mounted) return;
 
+    final liveGateway = ref.read(driveGatewayAdapterProvider);
+    final liveRoute = liveGateway.routeSnapshot;
+    if (!liveRoute.isConnected ||
+        liveRoute.identityKey != startIdentity ||
+        liveGateway.activeChannel?.verifiedSpkiSha256 != startSpki) {
+      _toast('连接已变更，请刷新密钥列表后重试', isError: true);
+      return;
+    }
+
     final onSelfDeleted = widget.onSelfKeyDeleted;
     setState(() => _mutating = true);
     try {
-      final gateway = ref.read(driveGatewayAdapterProvider);
-      await gateway.deleteDeviceKey(record.keyId);
+      await liveGateway.deleteDeviceKey(record.keyId);
       if (isSelf && onSelfDeleted != null) {
         if (mounted) {
           setState(() {
@@ -189,16 +226,23 @@ class _DeviceKeysPageState extends ConsumerState<DeviceKeysPage> {
         return;
       }
       if (!mounted) return;
-      _toast('已删除设备密钥：${record.keyLabel}');
+      _toast(isWeb ? '已吊销网页密钥：${record.keyLabel}' : '已删除设备密钥：${record.keyLabel}');
       await _refreshKeys();
     } on Object catch (err) {
       if (!mounted) return;
-      _toast('删除设备密钥失败：$err', isError: true);
+      _toast(isWeb ? '吊销网页密钥失败：$err' : '删除设备密钥失败：$err', isError: true);
     } finally {
       if (mounted) {
         setState(() => _mutating = false);
       }
     }
+  }
+
+  Future<void> _startWebLogin() async {
+    final authorized = await startWebLoginFlow(context, ref);
+    if (!mounted || authorized == null) return;
+    _toast('已授权网页端「${authorized.keyLabel}」登录');
+    await _refreshKeys();
   }
 
   Future<void> _openPairDeviceSheet() async {
@@ -343,177 +387,349 @@ class _DeviceKeysPageState extends ConsumerState<DeviceKeysPage> {
                 )
               : RefreshIndicator(
                   onRefresh: _refreshKeys,
-                  child: _keys.isEmpty
-                      ? ListView(
-                          children: const <Widget>[
-                            SizedBox(height: 120),
-                            Center(child: Text('服务端当前无授权设备密钥')),
-                          ],
-                        )
-                      : Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 720),
-                            child: ListView.separated(
-                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 92),
-                              itemCount: _keys.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 10),
-                              itemBuilder: (context, index) {
-                                final rec = _keys[index];
-                                final isSelf = currentKeyId != null &&
-                                    currentKeyId == rec.keyId;
-                                final created =
-                                    DateTime.fromMillisecondsSinceEpoch(
-                                  rec.createdUnixMs,
-                                );
-                                return AppleInsetGroup(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    16,
-                                    14,
-                                    8,
-                                    14,
-                                  ),
-                                  children: <Widget>[
-                                    Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Icon(
-                                          isSelf
-                                              ? Icons.verified_user_rounded
-                                              : Icons.devices_rounded,
-                                          color: isSelf
-                                              ? ApplePalette.green
-                                              : ApplePalette.accent(context),
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: <Widget>[
-                                              Wrap(
-                                                spacing: 8,
-                                                runSpacing: 4,
-                                                crossAxisAlignment:
-                                                    WrapCrossAlignment.center,
-                                                children: <Widget>[
-                                                  Text(
-                                                    rec.keyLabel,
-                                                    style: theme
-                                                        .textTheme.titleSmall
-                                                        ?.copyWith(
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                    ),
-                                                  ),
-                                                  if (isSelf)
-                                                    Container(
-                                                      padding: const EdgeInsets
-                                                          .symmetric(
-                                                        horizontal: 6,
-                                                        vertical: 2,
-                                                      ),
-                                                      decoration: BoxDecoration(
-                                                        color: ApplePalette
-                                                            .green
-                                                            .withValues(
-                                                          alpha: 0.14,
-                                                        ),
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(6),
-                                                      ),
-                                                      child: Text(
-                                                        '当前设备',
-                                                        style: theme.textTheme
-                                                            .labelSmall
-                                                            ?.copyWith(
-                                                          color: ApplePalette
-                                                              .green,
-                                                          fontWeight:
-                                                              FontWeight.w600,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                ],
-                                              ),
-                                              const SizedBox(height: 6),
-                                              Row(
-                                                children: <Widget>[
-                                                  Expanded(
-                                                    child: SelectableText(
-                                                      'key_id: ${rec.keyId}',
-                                                      style: theme
-                                                          .textTheme.bodySmall
-                                                          ?.copyWith(
-                                                        fontFamily: 'monospace',
-                                                        color: ApplePalette
-                                                            .secondaryText(
-                                                          context,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  IconButton(
-                                                    tooltip: '复制 key_id',
-                                                    visualDensity:
-                                                        VisualDensity.compact,
-                                                    onPressed: () async {
-                                                      await Clipboard.setData(
-                                                        ClipboardData(
-                                                          text: rec.keyId,
-                                                        ),
-                                                      );
-                                                      if (!mounted) return;
-                                                      _toast('已复制 key_id');
-                                                    },
-                                                    icon: const Icon(
-                                                      Icons.copy_rounded,
-                                                      size: 16,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                              Text(
-                                                '登记时间：${formatDateTime(created)}',
-                                                style: theme
-                                                    .textTheme.labelSmall
-                                                    ?.copyWith(
-                                                  color: ApplePalette
-                                                      .secondaryText(context),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        IconButton(
-                                          key: Key(
-                                            'delete_device_key_${rec.keyId}',
-                                          ),
-                                          tooltip: '删除密钥',
-                                          onPressed: _mutating
-                                              ? null
-                                              : () => unawaited(
-                                                    _confirmAndDeleteKey(
-                                                      rec,
-                                                      isSelf,
-                                                    ),
-                                                  ),
-                                          icon: Icon(
-                                            Icons.delete_outline_rounded,
-                                            color: theme.colorScheme.error,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                );
-                              },
-                            ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 108),
+                        children: _buildKeySections(
+                          context: context,
+                          theme: theme,
+                          currentKeyId: currentKeyId,
+                          isConnected: isConnected,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+    );
+  }
+
+  List<Widget> _buildKeySections({
+    required BuildContext context,
+    required ThemeData theme,
+    required String? currentKeyId,
+    required bool isConnected,
+  }) {
+    final appKeys =
+        _keys.where((k) => !k.isWebKey).toList(growable: false);
+    final webKeys =
+        _keys.where((k) => k.isWebKey).toList(growable: false);
+    final now = DateTime.now();
+
+    return <Widget>[
+      AppleInsetGroup(
+        padding: const EdgeInsets.all(16),
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: ApplePalette.accent(context).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.qr_code_scanner_rounded,
+                  color: ApplePalette.accent(context),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '网页端扫码登录',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '扫描电脑浏览器二维码，按需授予仅上传或读写权限',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: ApplePalette.secondaryText(context),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              key: const Key('scan_web_login_button'),
+              onPressed: (!isConnected || _mutating) ? null : _startWebLogin,
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+              label: const Text('扫码登录网页'),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 20),
+      _buildSectionHeader(
+        context,
+        headerKey: const Key('app_keys_section_header'),
+        title: '客户端设备密钥（完整权限）',
+        count: appKeys.length,
+      ),
+      const SizedBox(height: 8),
+      if (appKeys.isEmpty)
+        AppleInsetGroup(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          children: <Widget>[
+            Center(
+              child: Text(
+                '服务端当前无客户端设备密钥',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: ApplePalette.secondaryText(context),
+                ),
+              ),
+            ),
+          ],
+        )
+      else
+        for (var i = 0; i < appKeys.length; i++) ...<Widget>[
+          if (i > 0) const SizedBox(height: 10),
+          _buildKeyCard(
+            context: context,
+            theme: theme,
+            rec: appKeys[i],
+            isSelf: !appKeys[i].isWebKey &&
+                currentKeyId != null &&
+                currentKeyId == appKeys[i].keyId,
+            now: now,
+          ),
+        ],
+      const SizedBox(height: 24),
+      _buildSectionHeader(
+        context,
+        headerKey: const Key('web_keys_section_header'),
+        title: '已授权网页密钥',
+        count: webKeys.length,
+      ),
+      const SizedBox(height: 8),
+      if (webKeys.isEmpty)
+        AppleInsetGroup(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          children: <Widget>[
+            Center(
+              child: Text(
+                '暂无已授权网页端，点击上方「扫码登录网页」即可在电脑浏览器访问',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: ApplePalette.secondaryText(context),
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ],
+        )
+      else
+        for (var i = 0; i < webKeys.length; i++) ...<Widget>[
+          if (i > 0) const SizedBox(height: 10),
+          _buildKeyCard(
+            context: context,
+            theme: theme,
+            rec: webKeys[i],
+            isSelf: false,
+            now: now,
+          ),
+        ],
+    ];
+  }
+
+  Widget _buildSectionHeader(
+    BuildContext context, {
+    required Key headerKey,
+    required String title,
+    required int count,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      key: headerKey,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Row(
+        children: <Widget>[
+          Text(
+            title,
+            style: theme.textTheme.labelLarge?.copyWith(
+              color: ApplePalette.secondaryText(context),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              '$count',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: ApplePalette.secondaryText(context),
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBadge(
+    BuildContext context, {
+    required String label,
+    required Color color,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: color,
+              fontWeight: FontWeight.w600,
+            ),
+      ),
+    );
+  }
+
+  Widget _buildKeyCard({
+    required BuildContext context,
+    required ThemeData theme,
+    required DeviceKeyRecord rec,
+    required bool isSelf,
+    required DateTime now,
+  }) {
+    final isWeb = rec.isWebKey;
+    final createdText = isValidPositiveUnixMs(rec.createdUnixMs)
+        ? formatDateTime(DateTime.fromMillisecondsSinceEpoch(rec.createdUnixMs))
+        : '异常';
+    final accent = ApplePalette.accent(context);
+    final iconColor = isWeb
+        ? ApplePalette.orange
+        : (isSelf ? ApplePalette.green : accent);
+
+    return AppleInsetGroup(
+      padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
+      children: <Widget>[
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Icon(
+              isWeb
+                  ? Icons.language_rounded
+                  : (isSelf
+                      ? Icons.verified_user_rounded
+                      : Icons.devices_rounded),
+              color: iconColor,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      Text(
+                        rec.keyLabel,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (!isWeb && isSelf)
+                        _buildBadge(
+                          context,
+                          label: '当前设备',
+                          color: ApplePalette.green,
+                        ),
+                      if (isWeb) ...<Widget>[
+                        _buildBadge(
+                          context,
+                          label: rec.isWebUploadOnly ? '仅上传 /Inbox' : '读写管理',
+                          color: rec.isWebUploadOnly
+                              ? accent
+                              : ApplePalette.orange,
+                        ),
+                        _buildBadge(
+                          context,
+                          label: rec.isSingleTtl ? '单次有效' : '长期有效',
+                          color: rec.isSingleTtl
+                              ? ApplePalette.secondaryText(context)
+                              : ApplePalette.green,
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: SelectableText(
+                          'key_id: ${rec.keyId}',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontFamily: 'monospace',
+                            color: ApplePalette.secondaryText(context),
                           ),
                         ),
-                ),
+                      ),
+                      IconButton(
+                        tooltip: '复制 key_id',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: rec.keyId),
+                          );
+                          if (!mounted) return;
+                          _toast('已复制 key_id');
+                        },
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '登记时间：$createdText',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: ApplePalette.secondaryText(context),
+                    ),
+                  ),
+                  if (isWeb && rec.isSingleTtl) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      formatWebKeyExpiryText(rec.expiresUnixMs, now),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: ApplePalette.secondaryText(context),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            IconButton(
+              key: Key('delete_device_key_${rec.keyId}'),
+              tooltip: isWeb ? '吊销网页密钥' : '删除密钥',
+              onPressed: _mutating
+                  ? null
+                  : () => unawaited(_confirmAndDeleteKey(rec, isSelf)),
+              icon: Icon(
+                isWeb ? Icons.link_off_rounded : Icons.delete_outline_rounded,
+                color: theme.colorScheme.error,
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }

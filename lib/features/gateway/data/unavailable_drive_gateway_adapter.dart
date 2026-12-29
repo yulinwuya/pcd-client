@@ -233,13 +233,23 @@ final class UnavailableDriveGatewayAdapter implements DriveGatewayAdapter {
   Future<void> revokeShare(String shareId) async => _fail();
 
   @override
-  Future<List<DeviceKeyRecord>> listDeviceKeys() async => _fail();
+  Future<List<DeviceKeyRecord>> listDeviceKeys({bool includeWeb = false}) async =>
+      _fail();
 
   @override
   Future<DeviceKeyRecord> addDeviceKey({
     required String keyLabel,
     required String ed25519PubB64,
     required String mldsa65PubB64,
+  }) async =>
+      _fail();
+
+  @override
+  Future<DeviceKeyRecord> addWebKey({
+    required String keyLabel,
+    required String ed25519PubB64,
+    required String scope,
+    required String ttlMode,
   }) async =>
       _fail();
 

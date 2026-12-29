@@ -275,22 +275,54 @@ final class SystemEndpointsInfo {
   final bool fsStrongSnapshot;
 }
 
-/// Authorized peer device key record from `GET /drive/v1/keys`.
+/// Maximum safe Unix epoch millisecond value accepted for key timestamps
+/// (Year 3000-01-01T00:00:00Z, strictly within Dart DateTime's safe range).
+const int kMaxSafeUnixMs = 32503680000000;
+
+/// Maximum accepted lifetime for a `single` web key (12 hours + 60 s clock slack).
+const int kMaxSingleWebKeyTtlMs = 12 * 3600 * 1000 + 60000;
+
+/// Returns whether [value] is a valid positive Unix millisecond timestamp.
+bool isValidPositiveUnixMs(int value) => value > 0 && value <= kMaxSafeUnixMs;
+
+/// Returns whether a `single` web key's expiration falls strictly after
+/// [createdUnixMs] and within the 12-hour (+60 s slack) maximum TTL window.
+bool isValidSingleWebKeyExpiry({
+  required int createdUnixMs,
+  required int expiresUnixMs,
+}) =>
+    isValidPositiveUnixMs(expiresUnixMs) &&
+    expiresUnixMs > createdUnixMs &&
+    (expiresUnixMs - createdUnixMs) <= kMaxSingleWebKeyTtlMs;
+
+/// Authorized peer device or web key record from `GET /drive/v1/keys`.
 @immutable
 final class DeviceKeyRecord {
   const DeviceKeyRecord({
     required this.keyId,
     required this.keyLabel,
     required this.ed25519PubB64,
-    required this.mldsa65PubB64,
+    this.mldsa65PubB64,
     required this.createdUnixMs,
+    this.keyKind = kAppPqcKeyKind,
+    this.scope = kAppFullKeyScope,
+    this.ttlMode = kPersistentKeyTtlMode,
+    this.expiresUnixMs = 0,
   });
 
   final String keyId;
   final String keyLabel;
   final String ed25519PubB64;
-  final String mldsa65PubB64;
+  final String? mldsa65PubB64;
   final int createdUnixMs;
+  final String keyKind;
+  final String scope;
+  final String ttlMode;
+  final int expiresUnixMs;
+
+  bool get isWebKey => keyKind == kWebEd25519KeyKind;
+  bool get isSingleTtl => ttlMode == kSingleKeyTtlMode;
+  bool get isWebUploadOnly => scope == kWebUploadKeyScope;
 
   static DeviceKeyRecord fromJson(Map<String, dynamic> json) {
     final keyId = json['key_id'];
@@ -298,29 +330,125 @@ final class DeviceKeyRecord {
     final edPub = json['ed25519_pub'];
     final mlPub = json['mldsa65_pub'];
     final created = json['created_unix_ms'];
+    final keyKindRaw = json['key_kind'];
+    final scopeRaw = json['scope'];
+    final ttlModeRaw = json['ttl_mode'];
+    final expiresRaw = json['expires_unix_ms'];
     if (keyId is! String ||
         keyLabel is! String ||
         edPub is! String ||
-        mlPub is! String ||
-        created is! int) {
+        created is! int ||
+        !isValidPositiveUnixMs(created)) {
       throw const FormatException('Malformed device key record');
     }
-    if (!verifyDeviceKeyIdMatchesPubs(
-      declaredKeyId: keyId,
-      ed25519PubB64: edPub,
-      mldsa65PubB64: mlPub,
-    )) {
-      throw const FormatException(
-        'Device key record key_id does not match canonical SHA-256 derivation',
+    if (keyKindRaw != null && keyKindRaw is! String) {
+      throw const FormatException('Invalid key_kind in device key record');
+    }
+    final keyKind = (keyKindRaw as String?) ?? kAppPqcKeyKind;
+
+    if (keyKind == kAppPqcKeyKind) {
+      if (mlPub is! String) {
+        throw const FormatException('Malformed app_pqc mldsa65_pub');
+      }
+      if (scopeRaw != null && scopeRaw is! String) {
+        throw const FormatException('Invalid scope in app_pqc key record');
+      }
+      if (ttlModeRaw != null && ttlModeRaw is! String) {
+        throw const FormatException('Invalid ttl_mode in app_pqc key record');
+      }
+      if (expiresRaw != null && expiresRaw is! int) {
+        throw const FormatException(
+          'Invalid expires_unix_ms in app_pqc key record',
+        );
+      }
+      final scope = (scopeRaw as String?) ?? kAppFullKeyScope;
+      final ttlMode = (ttlModeRaw as String?) ?? kPersistentKeyTtlMode;
+      final expiresUnixMs = (expiresRaw as int?) ?? 0;
+      if (scope != kAppFullKeyScope ||
+          ttlMode != kPersistentKeyTtlMode ||
+          expiresUnixMs != 0) {
+        throw const FormatException('Invalid metadata for app_pqc key record');
+      }
+      if (!verifyDeviceKeyIdMatchesPubs(
+        declaredKeyId: keyId,
+        ed25519PubB64: edPub,
+        mldsa65PubB64: mlPub,
+      )) {
+        throw const FormatException(
+          'Device key record key_id does not match canonical SHA-256 derivation',
+        );
+      }
+      return DeviceKeyRecord(
+        keyId: keyId,
+        keyLabel: keyLabel,
+        ed25519PubB64: edPub,
+        mldsa65PubB64: mlPub,
+        createdUnixMs: created,
+        keyKind: keyKind,
+        scope: scope,
+        ttlMode: ttlMode,
+        expiresUnixMs: expiresUnixMs,
       );
     }
-    return DeviceKeyRecord(
-      keyId: keyId,
-      keyLabel: keyLabel,
-      ed25519PubB64: edPub,
-      mldsa65PubB64: mlPub,
-      createdUnixMs: created,
-    );
+
+    if (keyKind == kWebEd25519KeyKind) {
+      if (mlPub != null && (mlPub is! String || mlPub.isNotEmpty)) {
+        throw const FormatException(
+          'web_ed25519 key record must have empty mldsa65_pub',
+        );
+      }
+      if (scopeRaw is! String ||
+          (scopeRaw != kWebUploadKeyScope && scopeRaw != kWebRwKeyScope)) {
+        throw const FormatException('Invalid scope for web_ed25519 key record');
+      }
+      if (ttlModeRaw is! String ||
+          (ttlModeRaw != kSingleKeyTtlMode &&
+              ttlModeRaw != kPersistentKeyTtlMode)) {
+        throw const FormatException(
+          'Missing or invalid ttl_mode for web_ed25519 key record',
+        );
+      }
+      if (expiresRaw is! int) {
+        throw const FormatException(
+          'Missing or invalid expires_unix_ms for web_ed25519 key record',
+        );
+      }
+      if (ttlModeRaw == kSingleKeyTtlMode) {
+        if (!isValidSingleWebKeyExpiry(
+          createdUnixMs: created,
+          expiresUnixMs: expiresRaw,
+        )) {
+          throw const FormatException(
+            'single web_ed25519 key requires valid expires_unix_ms within 12h of creation',
+          );
+        }
+      } else if (expiresRaw != 0) {
+        throw const FormatException(
+          'persistent web_ed25519 key must have expires_unix_ms == 0',
+        );
+      }
+      if (!verifyWebKeyIdMatchesPub(
+        declaredKeyId: keyId,
+        ed25519PubB64: edPub,
+      )) {
+        throw const FormatException(
+          'Web key record key_id does not match canonical SHA-256 derivation',
+        );
+      }
+      return DeviceKeyRecord(
+        keyId: keyId,
+        keyLabel: keyLabel,
+        ed25519PubB64: edPub,
+        mldsa65PubB64: null,
+        createdUnixMs: created,
+        keyKind: keyKind,
+        scope: scopeRaw,
+        ttlMode: ttlModeRaw,
+        expiresUnixMs: expiresRaw,
+      );
+    }
+
+    throw FormatException('Unknown key_kind in device key record: $keyKind');
   }
 }
 

@@ -1,7 +1,7 @@
 name: sftp_cloud_drive
 description: Personal private SFTP cloud drive client powered by SSH2 Ed25519 public-key authentication.
 publish_to: 'none'
-version: 1.3.1+2301
+version: 1.4.0+4400
 
 environment:
   sdk: '>=3.12.0 <4.0.0'

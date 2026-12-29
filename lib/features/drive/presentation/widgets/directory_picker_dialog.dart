@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:sftp_cloud_drive/core/models/remote_file_entry.dart';
@@ -12,6 +13,7 @@ class DirectoryPickerDialog extends StatefulWidget {
     required this.loadDirectory,
     this.showHiddenFiles = false,
     this.confirmLabel = '选择此目录',
+    this.excludedDirectoryPaths = const <String>{},
     super.key,
   });
 
@@ -20,6 +22,7 @@ class DirectoryPickerDialog extends StatefulWidget {
   final Future<List<RemoteFileEntry>> Function(String path) loadDirectory;
   final bool showHiddenFiles;
   final String confirmLabel;
+  final Set<String> excludedDirectoryPaths;
 
   @override
   State<DirectoryPickerDialog> createState() => _DirectoryPickerDialogState();
@@ -27,6 +30,7 @@ class DirectoryPickerDialog extends StatefulWidget {
 
 class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
   late String _currentPath;
+  late Set<String> _excludedPaths;
   List<RemoteFileEntry> _folders = const <RemoteFileEntry>[];
   bool _loading = true;
   String? _error;
@@ -35,8 +39,34 @@ class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
   @override
   void initState() {
     super.initState();
+    _excludedPaths = widget.excludedDirectoryPaths
+        .map(normalizeRemotePath)
+        .toSet();
     _currentPath = normalizeRemotePath(widget.initialPath);
     _fetchFolders(_currentPath);
+  }
+
+  @override
+  void didUpdateWidget(covariant DirectoryPickerDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!setEquals(
+      oldWidget.excludedDirectoryPaths,
+      widget.excludedDirectoryPaths,
+    )) {
+      _excludedPaths = widget.excludedDirectoryPaths
+          .map(normalizeRemotePath)
+          .toSet();
+    }
+  }
+
+  bool _isSameOrDescendant(String path, String excluded) {
+    if (excluded == '/') return true;
+    return path == excluded || path.startsWith('$excluded/');
+  }
+
+  bool _isExcluded(String path) {
+    final norm = normalizeRemotePath(path);
+    return _excludedPaths.any((excluded) => _isSameOrDescendant(norm, excluded));
   }
 
   Future<void> _fetchFolders(String path) async {
@@ -71,6 +101,7 @@ class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
   @override
   Widget build(BuildContext context) {
     final canGoUp = _currentPath != '/';
+    final isCurrentExcluded = _isExcluded(_currentPath);
     return AlertDialog(
       title: Text(widget.title),
       content: SizedBox(
@@ -106,6 +137,16 @@ class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
               ],
             ),
             const Divider(height: 1),
+            if (isCurrentExcluded)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                child: Text(
+                  '不可移动到所选文件夹自身或其子目录',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                ),
+              ),
             Expanded(
               child: _loading
                   ? const Center(child: CircularProgressIndicator())
@@ -125,10 +166,22 @@ class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
                               itemCount: _folders.length,
                               itemBuilder: (context, index) {
                                 final folder = _folders[index];
+                                final disabled = _isExcluded(folder.fullPath);
                                 return ListTile(
-                                  leading: const Icon(Icons.folder_rounded),
+                                  enabled: !disabled,
+                                  leading: Icon(
+                                    Icons.folder_rounded,
+                                    color: disabled
+                                        ? Theme.of(context).disabledColor
+                                        : null,
+                                  ),
                                   title: Text(folder.name),
-                                  onTap: () => _fetchFolders(folder.fullPath),
+                                  subtitle: disabled
+                                      ? const Text('不可移动到所选文件夹内部')
+                                      : null,
+                                  onTap: disabled
+                                      ? null
+                                      : () => _fetchFolders(folder.fullPath),
                                 );
                               },
                             ),
@@ -142,7 +195,9 @@ class _DirectoryPickerDialogState extends State<DirectoryPickerDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(_currentPath),
+          onPressed: isCurrentExcluded
+              ? null
+              : () => Navigator.of(context).pop(_currentPath),
           child: Text(widget.confirmLabel),
         ),
       ],

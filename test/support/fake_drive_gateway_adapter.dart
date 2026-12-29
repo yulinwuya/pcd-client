@@ -85,6 +85,9 @@ class FakeDriveGatewayAdapter implements DriveGatewayAdapter {
       <String, GatewayThumbnailResult>{};
   final Map<String, int> thumbnailErrorStatuses = <String, int>{};
   final List<String> fetchedThumbnailPaths = <String>[];
+  final List<String> listDirectoryCalls = <String>[];
+  final List<({String fromPath, String toPath})> renameCalls =
+      <({String fromPath, String toPath})>[];
   List<String> advertisedLanEndpoints = const <String>[];
   final List<bool> fetchSystemEndpointsPersistFlags = <bool>[];
   DevicePqcKeyBundle Function()? nextRotatedBundleFactory;
@@ -345,6 +348,7 @@ class FakeDriveGatewayAdapter implements DriveGatewayAdapter {
   @override
   Future<List<GatewayFileEntry>> listDirectory(String path) async {
     final norm = path.isEmpty ? '/' : path;
+    listDirectoryCalls.add(norm);
     final prefix = norm == '/' ? '/' : '$norm/';
     final result = <GatewayFileEntry>[];
     final seenDirs = <String>{};
@@ -417,8 +421,26 @@ class FakeDriveGatewayAdapter implements DriveGatewayAdapter {
 
   @override
   Future<void> renameEntry(String fromPath, String toPath) async {
+    renameCalls.add((fromPath: fromPath, toPath: toPath));
     if (files.containsKey(fromPath)) {
       files[toPath] = files.remove(fromPath)!;
+      return;
+    }
+    if (fromPath != '/' && directories.contains(fromPath)) {
+      final oldPrefix = '$fromPath/';
+      final dirsToMove = directories
+          .where((d) => d == fromPath || d.startsWith(oldPrefix))
+          .toList(growable: false);
+      for (final d in dirsToMove) {
+        directories.remove(d);
+        directories.add('$toPath${d.substring(fromPath.length)}');
+      }
+      final filesToMove = files.keys
+          .where((k) => k.startsWith(oldPrefix))
+          .toList(growable: false);
+      for (final k in filesToMove) {
+        files['$toPath${k.substring(fromPath.length)}'] = files.remove(k)!;
+      }
     }
   }
 

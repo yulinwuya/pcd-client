@@ -10,6 +10,21 @@ import 'package:sftp_cloud_drive/features/connection/application/connection_cont
 import 'package:sftp_cloud_drive/features/gateway/domain/drive_gateway_adapter.dart';
 
 @immutable
+final class BatchMoveResult {
+  const BatchMoveResult({
+    required this.movedCount,
+    required this.skippedSameDirCount,
+    required this.failedDetails,
+  });
+
+  final int movedCount;
+  final int skippedSameDirCount;
+  final List<String> failedDetails;
+
+  bool get hasFailures => failedDetails.isNotEmpty;
+}
+
+@immutable
 final class DriveState {
   const DriveState({
     this.currentPath = AppDefaults.remoteRootPath,
@@ -239,13 +254,130 @@ final class DriveController extends Notifier<DriveState> {
     await refresh();
   }
 
+  Future<BatchMoveResult> moveEntries(
+    List<RemoteFileEntry> entries,
+    String targetDirectory,
+  ) async {
+    if (entries.isEmpty) {
+      return const BatchMoveResult(
+        movedCount: 0,
+        skippedSameDirCount: 0,
+        failedDetails: <String>[],
+      );
+    }
+    final startGen = _identityGen;
+    final gateway = ref.read(driveGatewayAdapterProvider);
+    final normTarget = normalizeRemotePath(targetDirectory);
+    final seenPaths = <String>{};
+    final handledPaths = <String>{};
+    final candidates = <({RemoteFileEntry entry, String dest})>[];
+    final movedPaths = <String>{};
+    final failedDetails = <String>[];
+    var skippedSameDirCount = 0;
+
+    for (final entry in entries) {
+      final normEntry = normalizeRemotePath(entry.fullPath);
+      if (entry.isDirectory && normEntry == '/') {
+        if (seenPaths.add(normEntry)) {
+          failedDetails.add('不能将「${entry.name}」移动到自身或其子目录');
+        }
+        continue;
+      }
+      handledPaths.add(entry.fullPath);
+      if (!seenPaths.add(normEntry)) continue;
+      final dest = joinRemoteRawChild(normTarget, entry.name);
+      if (dest == normEntry) {
+        skippedSameDirCount++;
+        continue;
+      }
+      if (entry.isDirectory &&
+          (normTarget == normEntry || normTarget.startsWith('$normEntry/'))) {
+        failedDetails.add('不能将「${entry.name}」移动到自身或其子目录');
+        continue;
+      }
+      candidates.add((entry: entry, dest: dest));
+    }
+
+    if (candidates.isNotEmpty) {
+      final Set<String> existingNames;
+      try {
+        final existing = await listDirectorySilently(normTarget);
+        if (_identityGen != startGen) {
+          throw const IdentityChangedException();
+        }
+        existingNames = existing.map((e) => e.name).toSet();
+      } on IdentityChangedException {
+        rethrow;
+      } on Object catch (err) {
+        if (_identityGen != startGen) {
+          throw const IdentityChangedException();
+        }
+        return BatchMoveResult(
+          movedCount: 0,
+          skippedSameDirCount: skippedSameDirCount,
+          failedDetails: <String>['无法读取目标目录「$normTarget」：$err'],
+        );
+      }
+
+      for (final item in candidates) {
+        if (_identityGen != startGen) {
+          throw const IdentityChangedException();
+        }
+        final entry = item.entry;
+        if (existingNames.contains(entry.name)) {
+          failedDetails.add('目标目录已存在同名项「${entry.name}」');
+          continue;
+        }
+        try {
+          await gateway.renameEntry(entry.fullPath, item.dest);
+          existingNames.add(entry.name);
+          movedPaths.add(entry.fullPath);
+        } on IdentityChangedException {
+          rethrow;
+        } on Object catch (err) {
+          if (_identityGen != startGen) {
+            throw const IdentityChangedException();
+          }
+          failedDetails.add('移动「${entry.name}」失败：$err');
+        }
+      }
+    }
+
+    if (_identityGen != startGen) {
+      throw const IdentityChangedException();
+    }
+
+    final pathsToRemove = failedDetails.isEmpty ? handledPaths : movedPaths;
+    final nextSelected = Set<String>.from(state.selectedPaths)
+      ..removeAll(pathsToRemove);
+    final clearInspector = state.inspectorPath != null &&
+        movedPaths.contains(state.inspectorPath);
+    if (nextSelected.length != state.selectedPaths.length || clearInspector) {
+      state = state.copyWith(
+        selectedPaths: nextSelected,
+        clearInspector: clearInspector,
+      );
+    }
+
+    if (movedPaths.isNotEmpty) {
+      await refresh();
+      if (_identityGen != startGen) {
+        throw const IdentityChangedException();
+      }
+    }
+
+    return BatchMoveResult(
+      movedCount: movedPaths.length,
+      skippedSameDirCount: skippedSameDirCount,
+      failedDetails: List<String>.unmodifiable(failedDetails),
+    );
+  }
+
   Future<void> moveEntry(RemoteFileEntry entry, String targetDirectory) async {
-    final dest = joinRemoteRawChild(targetDirectory, entry.name);
-    if (dest == entry.fullPath) return;
-    await ref
-        .read(driveGatewayAdapterProvider)
-        .renameEntry(entry.fullPath, dest);
-    await refresh();
+    final result = await moveEntries(<RemoteFileEntry>[entry], targetDirectory);
+    if (result.hasFailures) {
+      throw SftpMetadataException(result.failedDetails.first);
+    }
   }
 
   Future<void> deleteEntries(List<RemoteFileEntry> entries) async {

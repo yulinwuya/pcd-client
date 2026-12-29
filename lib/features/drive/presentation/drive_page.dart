@@ -271,7 +271,10 @@ class _DrivePageState extends ConsumerState<DrivePage> {
                   : () {
                       Navigator.of(sheetCtx).pop();
                       unawaited(
-                        _showMoveDialog(currentEntry, settings.showHiddenFiles),
+                        _showMoveEntriesDialog(
+                          <RemoteFileEntry>[currentEntry],
+                          settings.showHiddenFiles,
+                        ),
                       );
                     },
               onDelete: currentEntry == null
@@ -519,22 +522,53 @@ class _DrivePageState extends ConsumerState<DrivePage> {
     }
   }
 
-  Future<void> _showMoveDialog(RemoteFileEntry entry, bool showHiddenFiles) async {
+  Future<void> _showMoveEntriesDialog(
+    List<RemoteFileEntry> entries,
+    bool showHiddenFiles,
+  ) async {
+    if (entries.isEmpty) return;
     final driveCtrl = ref.read(driveControllerProvider.notifier);
     final currentPath = ref.read(driveControllerProvider).currentPath;
+    final excludedDirs = entries
+        .where((e) => e.isDirectory)
+        .map((e) => normalizeRemotePath(e.fullPath))
+        .toSet();
+    final title = entries.length == 1
+        ? '移动「${entries.first.name}」到'
+        : '移动已选 ${entries.length} 项到';
     final destDir = await showDialog<String>(
       context: context,
       builder: (_) => DirectoryPickerDialog(
-        title: '移动「${entry.name}」到',
+        title: title,
         initialPath: currentPath,
         loadDirectory: driveCtrl.listDirectorySilently,
         showHiddenFiles: showHiddenFiles,
         confirmLabel: '移动到此处',
+        excludedDirectoryPaths: excludedDirs,
       ),
     );
     if (destDir == null || !mounted) return;
     try {
-      await driveCtrl.moveEntry(entry, destDir);
+      final result = await driveCtrl.moveEntries(entries, destDir);
+      if (!mounted) return;
+      final normTarget = normalizeRemotePath(destDir);
+      if (result.hasFailures) {
+        final detail = result.failedDetails.first;
+        final message = result.movedCount > 0
+            ? '已移动 ${result.movedCount} 项，${result.failedDetails.length} 项未移动：$detail'
+            : result.failedDetails.length == 1
+                ? '未移动：$detail'
+                : '${result.failedDetails.length} 项未移动：$detail';
+        _showError(message);
+      } else if (result.movedCount == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('所选项已在当前目录中')),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已将 ${result.movedCount} 项移动到 $normTarget')),
+        );
+      }
     } on Object catch (err) {
       if (!mounted) return;
       _showError(err.toString());
@@ -606,7 +640,12 @@ class _DrivePageState extends ConsumerState<DrivePage> {
           case 'rename':
             unawaited(_showRenameDialog(entry));
           case 'move':
-            unawaited(_showMoveDialog(entry, settings.showHiddenFiles));
+            unawaited(
+              _showMoveEntriesDialog(
+                <RemoteFileEntry>[entry],
+                settings.showHiddenFiles,
+              ),
+            );
           case 'delete':
             unawaited(_confirmDeleteEntries(<RemoteFileEntry>[entry]));
         }
@@ -750,6 +789,19 @@ class _DrivePageState extends ConsumerState<DrivePage> {
                   )),
         actions: drive.isSelectionMode
             ? <Widget>[
+                IconButton(
+                  key: const Key('selection_batch_move_button'),
+                  tooltip: '批量移动',
+                  onPressed: selectedEntries.isEmpty
+                      ? null
+                      : () => unawaited(
+                            _showMoveEntriesDialog(
+                              selectedEntries,
+                              settings.showHiddenFiles,
+                            ),
+                          ),
+                  icon: const Icon(Icons.drive_file_move_outlined),
+                ),
                 IconButton(
                   tooltip: '批量下载',
                   onPressed: () async {
@@ -1067,8 +1119,8 @@ class _DrivePageState extends ConsumerState<DrivePage> {
                           : () => _showRenameDialog(drive.inspectorEntry!),
                       onMove: drive.inspectorEntry == null
                           ? null
-                          : () => _showMoveDialog(
-                                drive.inspectorEntry!,
+                          : () => _showMoveEntriesDialog(
+                                <RemoteFileEntry>[drive.inspectorEntry!],
                                 settings.showHiddenFiles,
                               ),
                       onDelete: drive.inspectorEntry == null

@@ -67,8 +67,8 @@ final class AppDefaults {
   /// JPEG compression quality requested from server thumbnail endpoint.
   static const int thumbnailQuality = 72;
 
-  /// Maximum concurrent SFTP thumbnail / text snippet reads.
-  static const int maxConcurrentThumbnails = 3;
+  /// Maximum concurrent thumbnail / text snippet reads.
+  static const int maxConcurrentThumbnails = 6;
 
   /// Local App Lock PBKDF2-HMAC-SHA256 parameters and brute-force cooldown.
   static const int appLockPbkdf2Iterations = 120000;

@@ -44,6 +44,7 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
   String? _snippetText;
   String _loadedKey = '';
   bool _fadeVisible = false;
+  ThumbnailCancelToken? _activeCancelToken;
 
   bool get _hasValidator {
     if (widget.entry.snapshotReliable) {
@@ -71,6 +72,8 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
   void didUpdateWidget(covariant FilePreviewTile oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_loadedKey != _currentKey) {
+      _activeCancelToken?.cancel();
+      _activeCancelToken = null;
       _thumbResult = null;
       _snippetText = null;
       _fadeVisible = false;
@@ -78,12 +81,23 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
     }
   }
 
+  @override
+  void dispose() {
+    _activeCancelToken?.cancel();
+    _activeCancelToken = null;
+    super.dispose();
+  }
+
   void _scheduleLoadIfNeeded() {
+    _activeCancelToken?.cancel();
+    _activeCancelToken = null;
     final spec = classifyDesktopFileType(widget.entry);
     final reqKey = _currentKey;
     _loadedKey = reqKey;
 
     if (spec.category == DesktopFileCategory.image) {
+      final token = ThumbnailCancelToken();
+      _activeCancelToken = token;
       final loader = ref.read(thumbnailLoaderProvider);
       unawaited(
         loader
@@ -91,9 +105,10 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
               widget.entry,
               identityKey: widget.identityKey,
               refreshEpoch: widget.refreshEpoch,
+              cancelToken: token,
             )
             .then((result) {
-          if (!mounted || _loadedKey != reqKey) return;
+          if (!mounted || token.isCancelled || _loadedKey != reqKey) return;
           setState(() {
             _thumbResult = result;
             _fadeVisible = result.status == ThumbnailStatus.loaded;
@@ -104,6 +119,8 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
     }
 
     if (widget.enableTextSnippet && spec.isTextSnippetEligible) {
+      final token = ThumbnailCancelToken();
+      _activeCancelToken = token;
       final loader = ref.read(thumbnailLoaderProvider);
       unawaited(
         loader
@@ -111,9 +128,15 @@ class _FilePreviewTileState extends ConsumerState<FilePreviewTile> {
               widget.entry,
               identityKey: widget.identityKey,
               refreshEpoch: widget.refreshEpoch,
+              cancelToken: token,
             )
             .then((snippet) {
-          if (!mounted || _loadedKey != reqKey || snippet == null) return;
+          if (!mounted ||
+              token.isCancelled ||
+              _loadedKey != reqKey ||
+              snippet == null) {
+            return;
+          }
           setState(() => _snippetText = snippet);
         }),
       );

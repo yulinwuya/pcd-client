@@ -44,6 +44,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,33 +64,264 @@ class MainActivity : FlutterActivity() {
     private val loopbackAcceptTimeoutMs = 5000
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val exportExecutor = ThreadPoolExecutor(
+        4,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue<Runnable>(8),
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
+    private data class PendingExportCleanup(
+        val ownedStaging: File?,
+        val docToDelete: Uri?,
+    )
+
+    private val pendingExportCleanups = java.util.concurrent.ConcurrentLinkedQueue<PendingExportCleanup>()
+    private val exportCleanupExecutor = ThreadPoolExecutor(
+        2,
+        2,
+        15L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue<Runnable>(16),
+        { runnable -> Thread(runnable, "pcd-export-cleanup").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
     private val tunnelExecutor = ThreadPoolExecutor(
-        16,
-        16,
+        32,
+        32,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue<Runnable>(),
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply { allowCoreThreadTimeOut(true) }
+    private val pumpExecutor = ThreadPoolExecutor(
+        32,
+        32,
         30L,
         TimeUnit.SECONDS,
         ArrayBlockingQueue<Runnable>(32),
+        ThreadPoolExecutor.AbortPolicy(),
     ).apply { allowCoreThreadTimeOut(true) }
-    private val pumpExecutor = ThreadPoolExecutor(
-        16,
-        16,
-        30L,
-        TimeUnit.SECONDS,
-        ArrayBlockingQueue<Runnable>(16),
-    ).apply { allowCoreThreadTimeOut(true) }
+    private val dnsThreadSeq = java.util.concurrent.atomic.AtomicInteger(1)
     private val dnsExecutor = ThreadPoolExecutor(
         8,
         8,
         30L,
         TimeUnit.SECONDS,
         ArrayBlockingQueue<Runnable>(16),
+        { runnable ->
+            Thread(runnable, "pcd-direct-dns-${dnsThreadSeq.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.AbortPolicy(),
     ).apply { allowCoreThreadTimeOut(true) }
     private val pdfExecutor = Executors.newSingleThreadExecutor()
     private val secureRandom = SecureRandom()
     private val queueLock = Any()
     private val activeTunnels = ConcurrentHashMap<String, TunnelEntry>()
     private val activePdfDocs = ConcurrentHashMap<String, PdfDocEntry>()
-    private val activeExports = ConcurrentHashMap<String, AtomicBoolean>()
+    private enum class ExportTerminalState { ACTIVE, SUCCEEDED, CANCELLED }
+
+    private class PendingExportEntry(
+        val exportId: String,
+        val cancelFlag: AtomicBoolean,
+        private val result: MethodChannel.Result,
+        private val onDelivered: () -> Unit,
+    ) {
+        private val stateLock = Any()
+        private var state = ExportTerminalState.ACTIVE
+        private var createdUri: Uri? = null
+        private var delivered = false
+        private var committedPayload: Map<String, Any>? = null
+        private val validatedSrcRef = java.util.concurrent.atomic.AtomicReference<File?>(null)
+
+        fun tryClaimStagingFile(
+            srcFile: File,
+            attemptFile: File,
+            isTeardown: () -> Boolean,
+        ): File? = synchronized(stateLock) {
+            if (state != ExportTerminalState.ACTIVE || cancelFlag.get() || isTeardown()) {
+                return@synchronized null
+            }
+            if (!srcFile.renameTo(attemptFile)) {
+                return@synchronized null
+            }
+            validatedSrcRef.set(attemptFile)
+            attemptFile
+        }
+
+        fun takeValidatedSrc(): File? = validatedSrcRef.getAndSet(null)
+
+        fun attachCreatedUri(uri: Uri): Boolean = synchronized(stateLock) {
+            if (state != ExportTerminalState.ACTIVE || cancelFlag.get()) {
+                return@synchronized false
+            }
+            createdUri = uri
+            true
+        }
+
+        fun isCancelled(): Boolean = synchronized(stateLock) {
+            state == ExportTerminalState.CANCELLED || cancelFlag.get()
+        }
+
+        fun isSucceeded(): Boolean = synchronized(stateLock) {
+            state == ExportTerminalState.SUCCEEDED
+        }
+
+        fun tryCommitSucceeded(payload: Map<String, Any>): Boolean = synchronized(stateLock) {
+            if (state != ExportTerminalState.ACTIVE || cancelFlag.get()) {
+                return@synchronized false
+            }
+            state = ExportTerminalState.SUCCEEDED
+            createdUri = null
+            committedPayload = payload
+            true
+        }
+
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+        fun tryReplyCommittedSuccess() {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                val saved = synchronized(stateLock) {
+                    if (delivered || state != ExportTerminalState.SUCCEEDED) {
+                        return@synchronized null
+                    }
+                    val payload = committedPayload ?: return@synchronized null
+                    delivered = true
+                    payload
+                } ?: return
+                try {
+                    result.success(saved)
+                } finally {
+                    onDelivered()
+                }
+                return
+            }
+            val shouldPost = synchronized(stateLock) {
+                !delivered && state == ExportTerminalState.SUCCEEDED && committedPayload != null
+            }
+            if (!shouldPost) return
+            mainHandler.post(Runnable {
+                val saved = synchronized(stateLock) {
+                    if (delivered || state != ExportTerminalState.SUCCEEDED) {
+                        return@synchronized null
+                    }
+                    val payload = committedPayload ?: return@synchronized null
+                    delivered = true
+                    payload
+                } ?: return@Runnable
+                try {
+                    result.success(saved)
+                } finally {
+                    onDelivered()
+                }
+            })
+        }
+
+        /**
+         * Atomically transitions ACTIVE -> CANCELLED and returns ownership of any
+         * created document URI so callers delete it iff cancellation won.
+         */
+        fun tryMarkCancelled(): Pair<Boolean, Uri?> = synchronized(stateLock) {
+            cancelFlag.set(true)
+            if (state == ExportTerminalState.ACTIVE) {
+                state = ExportTerminalState.CANCELLED
+                val uri = createdUri
+                createdUri = null
+                return@synchronized Pair(true, uri)
+            }
+            Pair(false, null)
+        }
+
+        fun replyError(code: String, message: String) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                val shouldDeliver = synchronized(stateLock) {
+                    if (delivered || state == ExportTerminalState.SUCCEEDED) {
+                        false
+                    } else {
+                        delivered = true
+                        true
+                    }
+                }
+                if (shouldDeliver) {
+                    try {
+                        result.error(code, message, null)
+                    } finally {
+                        onDelivered()
+                    }
+                }
+                return
+            }
+            val shouldPost = synchronized(stateLock) {
+                !delivered && state != ExportTerminalState.SUCCEEDED
+            }
+            if (!shouldPost) return
+            mainHandler.post(Runnable {
+                val shouldDeliver = synchronized(stateLock) {
+                    if (delivered || state == ExportTerminalState.SUCCEEDED) {
+                        false
+                    } else {
+                        delivered = true
+                        true
+                    }
+                }
+                if (shouldDeliver) {
+                    try {
+                        result.error(code, message, null)
+                    } finally {
+                        onDelivered()
+                    }
+                }
+            })
+        }
+    }
+
+    private fun deleteValidatedStaging(entry: PendingExportEntry) {
+        val src = entry.takeValidatedSrc() ?: return
+        try {
+            if (src.exists()) src.delete()
+        } catch (_: Exception) {
+            // Best-effort cleanup of validated private staging file.
+        }
+    }
+
+    private fun drainPendingExportCleanups() {
+        while (true) {
+            val item = pendingExportCleanups.poll() ?: break
+            if (item.ownedStaging != null) {
+                try {
+                    if (item.ownedStaging.exists()) item.ownedStaging.delete()
+                } catch (_: Exception) {
+                    // Best-effort cleanup of attempt-unique staging file.
+                }
+            }
+            deleteCreatedDocumentBestEffort(item.docToDelete)
+        }
+    }
+
+    private fun scheduleExportCleanup(ownedStaging: File?, docToDelete: Uri?) {
+        if (ownedStaging == null && docToDelete == null) return
+        pendingExportCleanups.add(PendingExportCleanup(ownedStaging, docToDelete))
+        try {
+            exportCleanupExecutor.execute { drainPendingExportCleanups() }
+        } catch (_: RejectedExecutionException) {
+            // Item remains queued in pendingExportCleanups for any active worker
+            // to drain; no ownership is silently dropped during saturation.
+        }
+    }
+
+    private fun deleteCreatedDocumentBestEffort(uri: Uri?) {
+        uri ?: return
+        try {
+            DocumentsContract.deleteDocument(contentResolver, uri)
+        } catch (_: Exception) {
+            // Best-effort cleanup of incomplete or cancelled target document.
+        }
+    }
+
+    private val pendingExports = ConcurrentHashMap<String, PendingExportEntry>()
 
     private var shareChannel: MethodChannel? = null
     private var directSocketChannel: MethodChannel? = null
@@ -150,6 +382,22 @@ class MainActivity : FlutterActivity() {
                 remoteSocket = socket
                 return true
             }
+        }
+
+        fun replaceConnectingRemote(nextSocket: Socket): Boolean {
+            val previous: Socket?
+            synchronized(stateLock) {
+                if (closedFlag.get()) {
+                    closeQuietly(nextSocket)
+                    return false
+                }
+                previous = remoteSocket
+                remoteSocket = nextSocket
+            }
+            if (previous != null && previous !== nextSocket) {
+                closeQuietly(previous)
+            }
+            return true
         }
 
         fun attachServer(socket: ServerSocket): Boolean {
@@ -400,8 +648,19 @@ class MainActivity : FlutterActivity() {
                 }
                 "cancelExport" -> {
                     val exportId = call.arguments as? String
-                    if (!exportId.isNullOrEmpty()) {
-                        activeExports[exportId]?.set(true)
+                    val entry = if (!exportId.isNullOrEmpty()) pendingExports[exportId] else null
+                    if (entry != null) {
+                        val (wonCancel, orphanUri) = entry.tryMarkCancelled()
+                        if (entry.isSucceeded()) {
+                            entry.tryReplyCommittedSuccess()
+                        } else {
+                            entry.replyError("EXPORT_CANCELLED", "Export cancelled")
+                            val docToDelete = if (wonCancel) orphanUri else null
+                            // Only take validatedSrc before attachCreatedUri runs (stream input
+                            // is opened strictly afterward); otherwise worker finally deletes it.
+                            val staged = if (wonCancel && orphanUri == null) entry.takeValidatedSrc() else null
+                            scheduleExportCleanup(staged, docToDelete)
+                        }
                     }
                     result.success(null)
                 }
@@ -521,89 +780,154 @@ class MainActivity : FlutterActivity() {
             result.error("INVALID_ARGS", "Missing export arguments", null)
             return
         }
+        if (destroyed) {
+            result.error("EXPORT_CANCELLED", "Activity destroyed before export", null)
+            return
+        }
         val cancelFlag = AtomicBoolean(false)
-        activeExports[exportId] = cancelFlag
-        ioExecutor.execute {
-            var createdUri: Uri? = null
-            var validatedSrc: File? = null
-            var exportSucceeded = false
-            try {
-                val srcFile = File(sourcePath).canonicalFile
-                val allowedStagingRoots = listOfNotNull(
-                    getExternalFilesDir(null)?.let { File(it, "Downloads/staging").canonicalFile.path },
-                    File(applicationInfo.dataDir, "app_flutter/Downloads/staging").canonicalFile.path,
-                )
-                if (!srcFile.isFile || allowedStagingRoots.none { srcFile.path.startsWith(it + File.separator) }) {
-                    throw SecurityException("Source file must reside in dedicated download staging directory")
-                }
-                validatedSrc = srcFile
-                if (cancelFlag.get() || destroyed || Thread.currentThread().isInterrupted) {
-                    throw IOException("Export cancelled")
-                }
-                val safeName = sanitizeFileName(fileName) ?: throw IllegalArgumentException("Invalid file name")
-                val treeUri = Uri.parse(treeUriStr)
-                if (treeUri.scheme != "content") throw IllegalArgumentException("Invalid tree URI")
-                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
-                    treeUri,
-                    DocumentsContract.getTreeDocumentId(treeUri),
-                )
-                val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-                val docUri = DocumentsContract.createDocument(contentResolver, parentDocUri, resolvedMime, safeName)
-                    ?: throw IOException("Failed to create target document")
-                createdUri = docUri
-                FileInputStream(srcFile).use { input ->
-                    val output = contentResolver.openOutputStream(docUri, "w")
-                        ?: throw IOException("Failed to open target output stream")
-                    output.use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (cancelFlag.get() || destroyed || Thread.currentThread().isInterrupted) {
+        lateinit var entry: PendingExportEntry
+        entry = PendingExportEntry(
+            exportId = exportId,
+            cancelFlag = cancelFlag,
+            result = result,
+            onDelivered = { pendingExports.remove(exportId, entry) },
+        )
+        if (pendingExports.putIfAbsent(exportId, entry) != null) {
+            result.error("EXPORT_IN_PROGRESS", "Export already active for this id", null)
+            return
+        }
+        if (destroyed) {
+            entry.tryMarkCancelled()
+            entry.replyError("EXPORT_CANCELLED", "Activity destroyed before export")
+            return
+        }
+        try {
+            exportExecutor.execute {
+                var localCreatedUri: Uri? = null
+                try {
+                    val srcFile = File(sourcePath).canonicalFile
+                    val allowedStagingRoots = listOfNotNull(
+                        getExternalFilesDir(null)?.let { File(it, "Downloads/staging").canonicalFile.path },
+                        File(applicationInfo.dataDir, "app_flutter/Downloads/staging").canonicalFile.path,
+                    )
+                    if (!srcFile.isFile || allowedStagingRoots.none { srcFile.path.startsWith(it + File.separator) }) {
+                        throw SecurityException("Source file must reside in dedicated download staging directory")
+                    }
+                    if (entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted) {
+                        throw IOException("Export cancelled")
+                    }
+                    // Atomically claim an attempt-unique staging file under stateLock
+                    // BEFORE any reply can release Dart's path barrier so a cancelled
+                    // worker can never rename or delete a replacement attempt's file.
+                    val attemptFile = File(
+                        srcFile.parentFile,
+                        "${srcFile.name}.${UUID.randomUUID()}.exporting",
+                    )
+                    val ownedSource = entry.tryClaimStagingFile(
+                        srcFile,
+                        attemptFile,
+                        isTeardown = { destroyed || Thread.currentThread().isInterrupted },
+                    ) ?: throw IOException(
+                        if (entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted) {
+                            "Export cancelled"
+                        } else {
+                            "Failed to claim export staging file"
+                        },
+                    )
+                    if (entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted) {
+                        throw IOException("Export cancelled")
+                    }
+                    val safeName = sanitizeFileName(fileName) ?: throw IllegalArgumentException("Invalid file name")
+                    val treeUri = Uri.parse(treeUriStr)
+                    if (treeUri.scheme != "content") throw IllegalArgumentException("Invalid tree URI")
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri,
+                        DocumentsContract.getTreeDocumentId(treeUri),
+                    )
+                    val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                    val docUri = DocumentsContract.createDocument(contentResolver, parentDocUri, resolvedMime, safeName)
+                        ?: throw IOException("Failed to create target document")
+                    localCreatedUri = docUri
+                    val attached = entry.attachCreatedUri(docUri)
+                    if (attached) {
+                        // Ownership transferred to entry.stateLock; never retain a local deletion copy.
+                        localCreatedUri = null
+                    }
+                    if (!attached || destroyed || Thread.currentThread().isInterrupted) {
+                        throw IOException("Export cancelled")
+                    }
+                    FileInputStream(ownedSource).use { input ->
+                        val output = contentResolver.openOutputStream(docUri, "w")
+                            ?: throw IOException("Failed to open target output stream")
+                        output.use { out ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                if (entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted) {
+                                    throw IOException("Export cancelled")
+                                }
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                            }
+                            if (entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted) {
                                 throw IOException("Export cancelled")
                             }
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
+                            out.flush()
                         }
-                        out.flush()
                     }
-                }
-                exportSucceeded = true
-                val actualName = resolveDisplayName(docUri)?.takeIf { it.isNotBlank() } ?: safeName
-                val label = "${formatTreeDisplayName(treeUri)}/$actualName"
-                runOnUiThread {
-                    result.success(
-                        mapOf(
-                            "exportedUri" to docUri.toString(),
-                            "fileName" to actualName,
-                            "displayName" to label,
-                        ),
-                    )
-                }
-            } catch (err: Throwable) {
-                if (!exportSucceeded) {
-                    createdUri?.let {
+                    // Resolve display name BEFORE committing SUCCEEDED so Activity
+                    // destruction during a slow provider query can still cancel cleanly.
+                    val actualName = if (!destroyed) {
                         try {
-                            DocumentsContract.deleteDocument(contentResolver, it)
+                            resolveDisplayName(docUri)?.takeIf { it.isNotBlank() } ?: safeName
                         } catch (_: Exception) {
-                            // Best-effort cleanup of incomplete target document.
+                            safeName
                         }
+                    } else {
+                        safeName
                     }
-                }
-                val isCancelled = cancelFlag.get() || destroyed || Thread.currentThread().isInterrupted
-                val code = if (isCancelled) "EXPORT_CANCELLED" else "EXPORT_FAILED"
-                runOnUiThread {
-                    result.error(code, err.message ?: err.javaClass.simpleName, null)
-                }
-            } finally {
-                activeExports.remove(exportId, cancelFlag)
-                validatedSrc?.let {
-                    try {
-                        if (it.exists()) it.delete()
-                    } catch (_: Exception) {
-                        // Best-effort cleanup of validated private staging file.
+                    val label = "${formatTreeDisplayName(treeUri)}/$actualName"
+                    val payload = mapOf<String, Any>(
+                        "exportedUri" to docUri.toString(),
+                        "fileName" to actualName,
+                        "displayName" to label,
+                    )
+                    if (!entry.tryCommitSucceeded(payload)) {
+                        throw IOException("Export cancelled")
                     }
+                    // Deliver committed success IMMEDIATELY; entry stays in pendingExports
+                    // until the UI callback actually delivers the reply.
+                    entry.tryReplyCommittedSuccess()
+                    deleteValidatedStaging(entry)
+                } catch (err: Throwable) {
+                    if (!entry.isSucceeded()) {
+                        // Preserve original cancellation classification BEFORE mutating cancelFlag.
+                        val wasCancelled = entry.isCancelled() || destroyed || Thread.currentThread().isInterrupted
+                        val (wonCancel, orphanUri) = entry.tryMarkCancelled()
+                        val code = if (wasCancelled) "EXPORT_CANCELLED" else "EXPORT_FAILED"
+                        // Reply BEFORE potentially blocking provider cleanup so waiting slots never stall.
+                        entry.replyError(code, err.message ?: err.javaClass.simpleName)
+                        deleteValidatedStaging(entry)
+                        // After attachCreatedUri transfers ownership, localCreatedUri is null.
+                        val docToDelete = if (wonCancel) orphanUri ?: localCreatedUri else localCreatedUri
+                        deleteCreatedDocumentBestEffort(docToDelete)
+                    } else {
+                        deleteValidatedStaging(entry)
+                        entry.tryReplyCommittedSuccess()
+                    }
+                } finally {
+                    deleteValidatedStaging(entry)
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            val (_, orphanUri) = entry.tryMarkCancelled()
+            if (destroyed || exportExecutor.isShutdown) {
+                entry.replyError("EXPORT_CANCELLED", "Export executor shut down")
+            } else {
+                entry.replyError("EXPORT_BUSY", "Too many concurrent or stalled SAF exports")
+            }
+            deleteValidatedStaging(entry)
+            deleteCreatedDocumentBestEffort(orphanUri)
         }
     }
 
@@ -777,10 +1101,27 @@ class MainActivity : FlutterActivity() {
             doc.close()
             activePdfDocs.remove(id)
         }
-        for (flag in activeExports.values) {
-            flag.set(true)
+        for (entry in pendingExports.values) {
+            entry.cancelFlag.set(true)
         }
         ioExecutor.shutdownNow()
+        exportExecutor.shutdownNow()
+        for (entry in pendingExports.values) {
+            val (wonCancel, orphanUri) = entry.tryMarkCancelled()
+            if (entry.isSucceeded()) {
+                entry.tryReplyCommittedSuccess()
+            } else {
+                // Deliver cancellation reply BEFORE any filesystem cleanup so slow
+                // external storage never delays teardown replies.
+                entry.replyError("EXPORT_CANCELLED", "Activity destroyed during export")
+                val ownedStaging = entry.takeValidatedSrc()
+                val docToDelete = if (wonCancel) orphanUri else null
+                scheduleExportCleanup(ownedStaging, docToDelete)
+            }
+        }
+        // Graceful daemon-thread drain preserves ownership of queued cleanup tasks
+        // without blocking Activity teardown on slow document providers.
+        exportCleanupExecutor.shutdown()
         tunnelExecutor.shutdownNow()
         pumpExecutor.shutdownNow()
         dnsExecutor.shutdownNow()
@@ -797,56 +1138,183 @@ class MainActivity : FlutterActivity() {
     ) {
         try {
             tunnelExecutor.execute {
-                if (destroyed) {
-                    runOnUiThread {
-                        result.success(mapOf("supported" to false, "reason" to "destroyed"))
+                val resultReplied = AtomicBoolean(false)
+                fun replySuccess(payload: Map<String, Any>) {
+                    if (resultReplied.compareAndSet(false, true)) {
+                        runOnUiThread {
+                            result.success(payload)
+                        }
                     }
-                    return@execute
+                }
+                fun replyError(code: String, message: String) {
+                    if (resultReplied.compareAndSet(false, true)) {
+                        runOnUiThread {
+                            result.error(code, message, null)
+                        }
+                    }
                 }
 
-                val physicalNetwork = findPhysicalNetwork(preferLanOnly = isLan)
-                if (physicalNetwork == null) {
-                    runOnUiThread {
-                        result.success(
+                var entry: TunnelEntry? = null
+                var tunnelId: String? = null
+                try {
+                    if (destroyed) {
+                        replySuccess(mapOf("supported" to false, "reason" to "destroyed"))
+                        return@execute
+                    }
+
+                    val candidates = collectPhysicalNetworkCandidates(preferLanOnly = isLan)
+                    if (candidates.isEmpty()) {
+                        replySuccess(
                             mapOf(
                                 "supported" to false,
                                 "reason" to "no_non_vpn_network",
                             ),
                         )
-                    }
-                    return@execute
-                }
-
-                val entry = TunnelEntry()
-                val tunnelId = UUID.randomUUID().toString()
-                // Register before connect so onDestroy/closeDirectTunnel tears down in-flight dials.
-                activeTunnels[tunnelId] = entry
-                var answered = false
-                val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
-
-                fun remainingMs(): Int {
-                    val leftMs = (deadlineNs - System.nanoTime()) / 1_000_000L
-                    if (leftMs <= 0L) {
-                        throw java.net.SocketTimeoutException("Direct tunnel timeout")
-                    }
-                    return leftMs.toInt()
-                }
-
-                try {
-                    // Resolve strictly via the physical network with bounded timeout (no system DNS fallback).
-                    val resolvedAddress = resolveViaNetwork(physicalNetwork, host, remainingMs())
-                    val remoteSocket = Socket(Proxy.NO_PROXY)
-                    if (!entry.attachRemote(remoteSocket)) {
                         return@execute
                     }
-                    physicalNetwork.bindSocket(remoteSocket)
-                    remoteSocket.tcpNoDelay = true
-                    remoteSocket.keepAlive = true
-                    remoteSocket.connect(InetSocketAddress(resolvedAddress, port), remainingMs())
+
+                    val createdEntry = TunnelEntry()
+                    val createdId = UUID.randomUUID().toString()
+                    entry = createdEntry
+                    tunnelId = createdId
+                    // Register before connect so onDestroy/closeDirectTunnel tears down in-flight dials.
+                    activeTunnels[createdId] = createdEntry
+                    val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+
+                    fun remainingMs(): Int =
+                        ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+
+                    val isIpLiteral = parseIpLiteralOrNull(host) != null
+                    var connectedRemote: Socket? = null
+                    var primaryFailure: Exception? = null
+                    var triedNetworks = 0
+
+                    outer@ for ((cardIdx, candidate) in candidates.withIndex()) {
+                        if (destroyed || createdEntry.closed) {
+                            replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before DNS")
+                            return@execute
+                        }
+                        val remTotal = remainingMs()
+                        if (remTotal <= 0) {
+                            if (primaryFailure == null) {
+                                primaryFailure = java.net.SocketTimeoutException("Direct tunnel timeout")
+                            }
+                            break
+                        }
+                        val cardsLeft = candidates.size - cardIdx
+                        val cardBudgetMs = computeCardBudgetMs(remTotal, cardsLeft)
+                        val cardDeadlineNs = System.nanoTime() + cardBudgetMs * 1_000_000L
+                        val dnsBudgetMs = computeDnsBudgetMs(cardBudgetMs, cardsLeft, isIpLiteral)
+                        triedNetworks++
+
+                        val addresses = try {
+                            resolveAddressesViaNetwork(
+                                network = candidate.network,
+                                host = host,
+                                timeoutMs = dnsBudgetMs,
+                                preferIpv6First = candidate.isIpv6OnlyGlobal,
+                            )
+                        } catch (_: RejectedExecutionException) {
+                            if (destroyed || createdEntry.closed) {
+                                replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel aborted during DNS")
+                                return@execute
+                            }
+                            if (primaryFailure == null) {
+                                replyError("DIRECT_DNS_BUSY", "Direct tunnel DNS resolver busy")
+                                return@execute
+                            }
+                            break
+                        } catch (err: Exception) {
+                            if (destroyed || createdEntry.closed) {
+                                replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel aborted during DNS")
+                                return@execute
+                            }
+                            if (primaryFailure == null) primaryFailure = err
+                            continue
+                        }
+
+                        for ((addrIdx, resolvedAddress) in addresses.withIndex()) {
+                            if (destroyed || createdEntry.closed) {
+                                replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before bind")
+                                return@execute
+                            }
+                            val remBeforeConnect = remainingMs()
+                            if (remBeforeConnect <= 0) {
+                                if (primaryFailure == null) {
+                                    primaryFailure = java.net.SocketTimeoutException("Direct tunnel timeout")
+                                }
+                                break@outer
+                            }
+                            val addrsLeft = addresses.size - addrIdx
+                            val cardRemMs = ((cardDeadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                            if (cardsLeft > 1 && cardRemMs <= 0) {
+                                break
+                            }
+                            val addrBudgetMs = computeConnectBudgetMs(
+                                remainingTotalMs = remBeforeConnect,
+                                remainingCardMs = cardRemMs,
+                                cardsLeft = cardsLeft,
+                                addrsLeft = addrsLeft,
+                            )
+                            if (addrBudgetMs <= 0) {
+                                if (cardsLeft > 1) break else break@outer
+                            }
+                            val candidateSocket = Socket(Proxy.NO_PROXY)
+                            if (!createdEntry.replaceConnectingRemote(candidateSocket)) {
+                                replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before remote attach")
+                                return@execute
+                            }
+                            try {
+                                if (destroyed || createdEntry.closed) {
+                                    replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before bind")
+                                    return@execute
+                                }
+                                candidate.network.bindSocket(candidateSocket)
+                                candidateSocket.tcpNoDelay = true
+                                candidateSocket.keepAlive = true
+                                if (destroyed || createdEntry.closed) {
+                                    replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before connect")
+                                    return@execute
+                                }
+                                candidateSocket.connect(InetSocketAddress(resolvedAddress, port), addrBudgetMs)
+                                if (destroyed || createdEntry.closed) {
+                                    replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed after connect")
+                                    return@execute
+                                }
+                                connectedRemote = candidateSocket
+                                break@outer
+                            } catch (err: Exception) {
+                                if (destroyed || createdEntry.closed) {
+                                    replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel aborted during connect")
+                                    return@execute
+                                }
+                                try {
+                                    candidateSocket.close()
+                                } catch (_: Exception) {
+                                    // Best-effort cleanup of failed attempt socket.
+                                }
+                                if (primaryFailure == null) primaryFailure = err
+                            }
+                        }
+                    }
+
+                    val remoteSocket = connectedRemote
+                    if (remoteSocket == null) {
+                        val failure = primaryFailure ?: java.net.SocketTimeoutException("Direct tunnel timeout")
+                        val baseMessage = failure.message ?: failure.javaClass.simpleName
+                        val message = if (triedNetworks > 1) {
+                            "$baseMessage [tried $triedNetworks physical networks]"
+                        } else {
+                            baseMessage
+                        }
+                        replyError("DIRECT_CONNECT_FAILED", message)
+                        return@execute
+                    }
 
                     val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
                     serverSocket.soTimeout = loopbackAcceptTimeoutMs
-                    if (!entry.attachServer(serverSocket)) {
+                    if (!createdEntry.attachServer(serverSocket)) {
+                        replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel closed before server attach")
                         return@execute
                     }
 
@@ -854,22 +1322,19 @@ class MainActivity : FlutterActivity() {
                     secureRandom.nextBytes(tokenBytes)
                     val authTokenHex = tokenBytes.joinToString("") { b -> "%02x".format(b) }
                     val bridgePort = serverSocket.localPort
-                    answered = true
-                    runOnUiThread {
-                        result.success(
-                            mapOf(
-                                "supported" to true,
-                                "tunnelId" to tunnelId,
-                                "bridgePort" to bridgePort,
-                                "authToken" to authTokenHex,
-                            ),
-                        )
-                    }
+                    replySuccess(
+                        mapOf(
+                            "supported" to true,
+                            "tunnelId" to createdId,
+                            "bridgePort" to bridgePort,
+                            "authToken" to authTokenHex,
+                        ),
+                    )
 
                     // Accept single local Dart connection, close ServerSocket immediately.
                     val localSocket = serverSocket.accept()
-                    entry.closeServerOnly()
-                    if (!entry.attachLocal(localSocket)) {
+                    createdEntry.closeServerOnly()
+                    if (!createdEntry.attachLocal(localSocket)) {
                         return@execute
                     }
                     localSocket.tcpNoDelay = true
@@ -882,42 +1347,44 @@ class MainActivity : FlutterActivity() {
                     while (readTotal < presented.size) {
                         val n = localIn.read(presented, readTotal, presented.size - readTotal)
                         if (n <= 0) {
-                            entry.close()
+                            createdEntry.close()
                             return@execute
                         }
                         readTotal += n
                     }
                     if (!MessageDigest.isEqual(tokenBytes, presented)) {
-                        entry.close()
+                        createdEntry.close()
                         return@execute
                     }
                     localSocket.soTimeout = 0
 
-                    if (destroyed || entry.closed) {
+                    if (destroyed || createdEntry.closed) {
                         return@execute
                     }
 
                     val pumpFuture = pumpExecutor.submit {
-                        pumpStream(localIn, remoteSocket.getOutputStream(), entry)
+                        pumpStream(localIn, remoteSocket.getOutputStream(), createdEntry)
                     }
-                    pumpStream(remoteSocket.getInputStream(), localSocket.getOutputStream(), entry)
-                    entry.close()
+                    pumpStream(remoteSocket.getInputStream(), localSocket.getOutputStream(), createdEntry)
+                    createdEntry.close()
                     pumpFuture.cancel(true)
                 } catch (err: Exception) {
-                    entry.close()
-                    activeTunnels.remove(tunnelId)
-                    if (!answered) {
-                        runOnUiThread {
-                            result.error(
-                                "DIRECT_CONNECT_FAILED",
-                                err.message ?: err.javaClass.simpleName,
-                                null,
-                            )
-                        }
+                    entry?.close()
+                    if (tunnelId != null) {
+                        activeTunnels.remove(tunnelId)
                     }
+                    replyError(
+                        "DIRECT_CONNECT_FAILED",
+                        err.message ?: err.javaClass.simpleName,
+                    )
                 } finally {
-                    entry.close()
-                    activeTunnels.remove(tunnelId)
+                    entry?.close()
+                    if (tunnelId != null) {
+                        activeTunnels.remove(tunnelId)
+                    }
+                    if (!resultReplied.get()) {
+                        replyError("DIRECT_TUNNEL_ABORTED", "Direct tunnel exited before reply")
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -945,17 +1412,35 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun resolveViaNetwork(network: Network, host: String, timeoutMs: Int): InetAddress {
+    private fun resolveAddressesViaNetwork(
+        network: Network,
+        host: String,
+        timeoutMs: Int,
+        preferIpv6First: Boolean,
+    ): List<InetAddress> {
         val literal = parseIpLiteralOrNull(host)
-        if (literal != null) return literal
-        val future = dnsExecutor.submit<InetAddress> {
-            val addresses = network.getAllByName(host)
-            addresses.firstOrNull { it is Inet4Address }
-                ?: addresses.firstOrNull()
-                ?: throw UnknownHostException("Physical network DNS returned no records for $host")
+        if (literal != null) return listOf(literal)
+        if (timeoutMs <= 0) {
+            throw java.net.SocketTimeoutException("Direct tunnel DNS timeout")
+        }
+        val future = dnsExecutor.submit<List<InetAddress>> {
+            val raw = network.getAllByName(host)?.toList().orEmpty()
+            val ordered = orderResolvedAddresses(
+                addresses = raw,
+                preferIpv6First = preferIpv6First,
+                maxAddresses = 4,
+            )
+            if (ordered.isEmpty()) {
+                throw UnknownHostException("Physical network DNS returned no records for $host")
+            }
+            ordered
         }
         return try {
             future.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        } catch (err: java.util.concurrent.ExecutionException) {
+            future.cancel(true)
+            val cause = err.cause
+            if (cause is Exception) throw cause else throw err
         } catch (err: Exception) {
             future.cancel(true)
             throw err
@@ -1007,40 +1492,68 @@ class MainActivity : FlutterActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun findPhysicalNetwork(preferLanOnly: Boolean): Network? {
+    private fun collectPhysicalNetworkCandidates(
+        preferLanOnly: Boolean,
+    ): List<PhysicalNetworkCandidate<Network>> {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return null
-        val networks = cm.allNetworks
-        var bestEthernet: Network? = null
-        var bestWifi: Network? = null
-        var bestCellular: Network? = null
-        var bestOther: Network? = null
-
+            ?: return emptyList()
+        val activeNetwork = try {
+            cm.activeNetwork
+        } catch (_: Exception) {
+            null
+        }
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Exception) {
+            emptyArray()
+        }
+        val rawCandidates = mutableListOf<PhysicalNetworkCandidate<Network>>()
         for (network in networks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> {
-                    bestEthernet = network
-                }
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
-                    bestWifi = network
-                }
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
-                    bestCellular = network
-                }
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> {
-                    bestOther = network
-                }
+            val caps = try {
+                cm.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val linkProps = try {
+                cm.getLinkProperties(network)
+            } catch (_: Exception) {
+                null
             }
+            val usableAddrs = linkProps?.linkAddresses
+                ?.mapNotNull { it.address }
+                ?.filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                .orEmpty()
+            val hasGlobalV6 = usableAddrs.any { it is Inet6Address && !it.isMulticastAddress }
+            val hasGlobalV4 = usableAddrs.any { it is Inet4Address }
+            val hasDefaultRoute = linkProps?.routes?.any { it.isDefaultRoute } == true
+            val hasDnsServers = linkProps?.dnsServers?.isNotEmpty() == true
+            rawCandidates.add(
+                PhysicalNetworkCandidate(
+                    network = network,
+                    isNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+                    hasVpnTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                    hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    isNotRestricted = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    hasIms = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_IMS),
+                    hasMms = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_MMS),
+                    hasEims = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_EIMS),
+                    hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                    isActiveDefault = (activeNetwork != null && network == activeNetwork),
+                    hasDefaultRoute = hasDefaultRoute,
+                    hasDnsServers = hasDnsServers,
+                    hasUsableLinkAddresses = usableAddrs.isNotEmpty(),
+                    isIpv6OnlyGlobal = hasGlobalV6 && !hasGlobalV4,
+                ),
+            )
         }
-
-        return if (preferLanOnly) {
-            bestEthernet ?: bestWifi ?: bestOther
-        } else {
-            bestEthernet ?: bestWifi ?: bestCellular ?: bestOther
-        }
+        return selectCandidatePhysicalNetworks(
+            candidates = rawCandidates,
+            preferLanOnly = preferLanOnly,
+            maxCandidates = 2,
+        )
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {

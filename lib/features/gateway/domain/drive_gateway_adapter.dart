@@ -124,6 +124,9 @@ abstract interface class DriveGatewayAdapter {
     String? expectedContentSha256Hex,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+    void Function(String sha256Hex)? onDigestEstablished,
     void Function(int transferredBytes, int totalBytes)? onProgress,
   });
 
@@ -138,6 +141,8 @@ abstract interface class DriveGatewayAdapter {
     void Function(String uploadId)? onUploadIdAssigned,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
     void Function(int transferredBytes, int totalBytes)? onProgress,
   });
 

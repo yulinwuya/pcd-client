@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:sftp_cloud_drive/app/apple_theme.dart';
+import 'package:sftp_cloud_drive/core/errors/app_errors.dart';
 import 'package:sftp_cloud_drive/core/models/drive_gateway_models.dart';
 import 'package:sftp_cloud_drive/core/utils/byte_format.dart';
 import 'package:sftp_cloud_drive/features/connection/application/connection_controller.dart';
@@ -130,8 +131,9 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
 
   Future<void> _runTaskAction(
     String actionLabel,
-    Future<void> Function() action,
-  ) async {
+    Future<void> Function() action, {
+    bool isDelete = false,
+  }) async {
     setState(() => _mutating = true);
     try {
       await action();
@@ -140,6 +142,17 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
         SnackBar(content: Text('已$actionLabel')),
       );
       await _refresh();
+    } on PqcCoreException catch (err) {
+      if (!mounted) return;
+      final message = (isDelete && err.httpStatus == 409)
+          ? '任务正在提交合并，请稍后重试'
+          : '$actionLabel失败：$err';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
     } on Object catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -156,6 +169,8 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
   }
 
   Future<void> _confirmDelete(ServerTaskRecord task) async {
+    final originGateway = ref.read(driveGatewayAdapterProvider);
+    final originIdentity = originGateway.routeSnapshot.identityKey;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -181,9 +196,19 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    final currentGateway = ref.read(driveGatewayAdapterProvider);
+    if (!identical(currentGateway, originGateway) ||
+        !currentGateway.routeSnapshot.isConnected ||
+        currentGateway.routeSnapshot.identityKey != originIdentity) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('连接身份已变更，已取消清理操作')),
+      );
+      return;
+    }
     await _runTaskAction(
       '清理任务残留',
-      () => ref.read(driveGatewayAdapterProvider).deleteTask(task.taskId),
+      () => originGateway.deleteTask(task.taskId),
+      isDelete: true,
     );
   }
 
@@ -342,6 +367,16 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
                                   ),
                                 ],
                               ),
+                              if (isUpload)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Text(
+                                    '分片上传未完成（需在原发起设备继续，或点击下方清理残留）',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: ApplePalette.secondaryText(context),
+                                    ),
+                                  ),
+                                ),
                               if (task.errorMessage != null &&
                                   task.errorMessage!.isNotEmpty)
                                 Padding(
@@ -405,7 +440,8 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
                       spacing: 8,
                       runSpacing: 4,
                       children: <Widget>[
-                        if (task.status == ServerTaskStatus.active)
+                        if (task.taskKind == ServerTaskKind.offlineDownload &&
+                            task.status == ServerTaskStatus.active)
                           OutlinedButton.icon(
                             key: Key('pause_server_task_${task.taskId}'),
                             onPressed: _mutating
@@ -421,8 +457,8 @@ class _ServerTasksViewState extends ConsumerState<ServerTasksView> {
                             icon: const Icon(Icons.pause_rounded, size: 16),
                             label: const Text('暂停'),
                           ),
-                        if (task.status == ServerTaskStatus.paused ||
-                            task.status == ServerTaskStatus.failed)
+                        if (task.taskKind == ServerTaskKind.offlineDownload &&
+                            task.status == ServerTaskStatus.paused)
                           OutlinedButton.icon(
                             key: Key('resume_server_task_${task.taskId}'),
                             onPressed: _mutating

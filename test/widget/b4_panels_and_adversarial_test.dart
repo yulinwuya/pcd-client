@@ -3175,6 +3175,8 @@ final class _RecordingResumeGateway extends FakeDriveGatewayAdapter {
     void Function(String uploadId)? onUploadIdAssigned,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
     void Function(int transferredBytes, int totalBytes)? onProgress,
   }) async {
     resumeFlags.add(allowInitialResume);

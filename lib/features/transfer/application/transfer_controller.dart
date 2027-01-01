@@ -15,6 +15,7 @@ import 'package:sftp_cloud_drive/core/models/remote_file_entry.dart';
 import 'package:sftp_cloud_drive/core/utils/byte_format.dart';
 import 'package:sftp_cloud_drive/features/auth_keys/application/auth_key_controller.dart';
 import 'package:sftp_cloud_drive/features/connection/application/connection_controller.dart';
+import 'package:sftp_cloud_drive/features/gateway/data/pqc_drive_gateway_adapter.dart';
 import 'package:sftp_cloud_drive/features/preview/domain/preview_file_classifier.dart';
 import 'package:sftp_cloud_drive/features/transfer/data/download_directory_bridge.dart';
 import 'package:sftp_cloud_drive/features/transfer/domain/transfer_cancel_token.dart';
@@ -38,8 +39,48 @@ final class TransferController extends Notifier<List<TransferTask>> {
   final Set<String> _resumeEligibleUploads = <String>{};
   final List<String> _fifoQueue = <String>[];
   final Map<String, String> _reservedTargetOwners = <String, String>{};
+  // Shared across identity invalidations and provider rebuilds so in-flight
+  // cleanup and unwinding gateway downloads/exports finish before same-path reuse.
+  static final Map<
+      String,
+      List<({
+        String taskId,
+        String remotePath,
+        String targetPath,
+        String? stagingPath,
+        Set<String> identityLineage,
+        Future<void> done,
+      })>> _stagingCleanupBarriers = <String,
+      List<({
+        String taskId,
+        String remotePath,
+        String targetPath,
+        String? stagingPath,
+        Set<String> identityLineage,
+        Future<void> done,
+      })>>{};
+  static final Map<
+      String,
+      List<({
+        String taskId,
+        String remotePath,
+        String targetPath,
+        String? stagingPath,
+        Set<String> identityLineage,
+        Future<void> done,
+      })>> _activeDownloadOps = <String,
+      List<({
+        String taskId,
+        String remotePath,
+        String targetPath,
+        String? stagingPath,
+        Set<String> identityLineage,
+        Future<void> done,
+      })>>{};
   final Random _random = Random.secure();
   final Map<String, String> _rotatedIdentityAliases = <String, String>{};
+  final Map<String, int> _taskAttemptOrder = <String, int>{};
+  int _attemptSeq = 0;
   int _runningCount = 0;
   int _identityGeneration = 0;
 
@@ -53,6 +94,8 @@ final class TransferController extends Notifier<List<TransferTask>> {
       );
     });
     ref.onDispose(() {
+      _identityGeneration++;
+      _runningCount = 0;
       unawaited(rotSub.cancel());
       for (final token in _tokens.values) {
         token.cancel();
@@ -63,6 +106,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
       _fifoQueue.clear();
       _reservedTargetOwners.clear();
       _rotatedIdentityAliases.clear();
+      _taskAttemptOrder.clear();
     });
     return const <TransferTask>[];
   }
@@ -93,7 +137,8 @@ final class TransferController extends Notifier<List<TransferTask>> {
 
   String _resolveIdentityAlias(String candidate) {
     var cursor = candidate;
-    for (var hops = 0; hops < 16; hops++) {
+    final visited = <String>{};
+    while (visited.add(cursor)) {
       final mapped = _rotatedIdentityAliases[cursor];
       if (mapped == null || mapped == cursor) return cursor;
       cursor = mapped;
@@ -102,10 +147,311 @@ final class TransferController extends Notifier<List<TransferTask>> {
   }
 
   bool _matchesCurrentIdentity(String taskIdentity) {
-    if (taskIdentity.isEmpty) return true;
+    if (taskIdentity.isEmpty) return false;
     final current = _currentIdentityKey();
     if (current.isEmpty) return false;
     return taskIdentity == current || _resolveIdentityAlias(taskIdentity) == current;
+  }
+
+  bool _matchesNonEmptyCurrentIdentity(String taskIdentity) =>
+      taskIdentity.isNotEmpty && _matchesCurrentIdentity(taskIdentity);
+
+  void _applyCancelledState(String id, {int? expectedGen}) {
+    _resumeEligibleUploads.remove(id);
+    _updateTask(
+      id,
+      (t) => t.copyWith(
+        status: TransferStatus.cancelled,
+        clearServerUploadId: true,
+        clearUploadSourceSha256: true,
+        clearError: true,
+        transferredBytes: 0,
+        speedBytesPerSecond: 0,
+        completedAt: DateTime.now(),
+      ),
+      expectedGen: expectedGen,
+    );
+  }
+
+  void _tryDeleteRemoteUploadBestEffort(String? uploadId, String identityKey) {
+    if (uploadId == null || uploadId.isEmpty || !ref.mounted) return;
+    final gateway = ref.read(driveGatewayAdapterProvider);
+    if (!gateway.routeSnapshot.isConnected ||
+        gateway.routeSnapshot.identityKey.isEmpty) {
+      return;
+    }
+    if (!_matchesNonEmptyCurrentIdentity(identityKey)) return;
+    unawaited(
+      gateway.deleteTask(uploadId).catchError((Object _) {
+        // Best-effort cleanup of server staging chunks without blocking UI.
+      }),
+    );
+  }
+
+  Set<String> _collectIdentityLineageKeys(String baseIdentity) {
+    final candidateKeys = <String>{
+      if (baseIdentity.isNotEmpty) baseIdentity,
+    };
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (final entry in _rotatedIdentityAliases.entries) {
+        if (candidateKeys.contains(entry.value) &&
+            candidateKeys.add(entry.key)) {
+          changed = true;
+        }
+      }
+    }
+    return candidateKeys;
+  }
+
+  bool _stagingOverlaps({
+    required String remotePathA,
+    required String targetPathA,
+    required String? stagingPathA,
+    required Set<String> lineageA,
+    required String remotePathB,
+    required String targetPathB,
+    required String? stagingPathB,
+    required Set<String> lineageB,
+  }) =>
+      (stagingPathA != null && stagingPathA == stagingPathB) ||
+      (targetPathA == targetPathB &&
+          remotePathA == remotePathB &&
+          lineageA.any(lineageB.contains));
+
+  List<Future<void>> _collectOverlappingStagingWaits(
+    String lockKey, {
+    required String remotePath,
+    required String targetPath,
+    required String? stagingPath,
+    required Set<String> identityLineage,
+  }) {
+    final waits = <Future<void>>[];
+    for (final map in <Map<String, List<({
+      String taskId,
+      String remotePath,
+      String targetPath,
+      String? stagingPath,
+      Set<String> identityLineage,
+      Future<void> done,
+    })>>>[_activeDownloadOps, _stagingCleanupBarriers]) {
+      final entries = map[lockKey];
+      if (entries == null) continue;
+      for (final entry in entries) {
+        if (_stagingOverlaps(
+          remotePathA: entry.remotePath,
+          targetPathA: entry.targetPath,
+          stagingPathA: entry.stagingPath,
+          lineageA: entry.identityLineage,
+          remotePathB: remotePath,
+          targetPathB: targetPath,
+          stagingPathB: stagingPath,
+          lineageB: identityLineage,
+        )) {
+          waits.add(entry.done);
+        }
+      }
+    }
+    return waits;
+  }
+
+  Future<void> _settleDownloadCleanup(TransferTask task, String lockKey) {
+    final waits = _collectOverlappingStagingWaits(
+      lockKey,
+      remotePath: task.remotePath,
+      targetPath: task.stagingPath ?? task.localPath,
+      stagingPath: task.stagingPath,
+      identityLineage: _collectIdentityLineageKeys(task.identityKey),
+    );
+    final cleanup = _deleteDownloadPartFilesBestEffort(task, lockKey);
+    if (waits.isNotEmpty) {
+      unawaited(cleanup);
+      return Future<void>.value();
+    }
+    return cleanup;
+  }
+
+  Future<void> _awaitDownloadPathQuiescent(
+    String lockKey, {
+    required String remotePath,
+    required String targetPath,
+    required String? stagingPath,
+    required Set<String> identityLineage,
+    TransferCancelToken? stopToken,
+  }) async {
+    while (true) {
+      if (stopToken != null) {
+        if (stopToken.isCancelled) throw const TransferCancelledException();
+        if (stopToken.isPaused) throw const TransferPausedException();
+      }
+      final waits = _collectOverlappingStagingWaits(
+        lockKey,
+        remotePath: remotePath,
+        targetPath: targetPath,
+        stagingPath: stagingPath,
+        identityLineage: identityLineage,
+      );
+      if (waits.isEmpty) return;
+      if (stopToken == null) {
+        await Future.wait(waits);
+        continue;
+      }
+      final stopWake = Completer<void>();
+      void onStop() {
+        if (!stopWake.isCompleted) stopWake.complete();
+      }
+      stopToken.addStopListener(onStop);
+      try {
+        await Future.any<void>(<Future<void>>[
+          Future.wait(waits).then<void>((_) {}),
+          stopWake.future,
+        ]);
+      } finally {
+        stopToken.removeStopListener(onStop);
+      }
+    }
+  }
+
+  Future<void> _deleteDownloadPartFilesBestEffort(
+    TransferTask task,
+    String lockKey,
+  ) {
+    // Capture predecessor identity keys synchronously before any await or
+    // alias-map clear during identity invalidation.
+    final candidateKeys = _collectIdentityLineageKeys(task.identityKey);
+    final taskTargetPath = task.stagingPath ?? task.localPath;
+    final startGen = _identityGeneration;
+    final waits = _collectOverlappingStagingWaits(
+      lockKey,
+      remotePath: task.remotePath,
+      targetPath: taskTargetPath,
+      stagingPath: task.stagingPath,
+      identityLineage: candidateKeys,
+    );
+    final cleanupDone = Completer<void>();
+    final cleanupEntry = (
+      taskId: task.id,
+      remotePath: task.remotePath,
+      targetPath: taskTargetPath,
+      stagingPath: task.stagingPath,
+      identityLineage: candidateKeys,
+      done: cleanupDone.future,
+    );
+    (_stagingCleanupBarriers[lockKey] ??= []).add(cleanupEntry);
+    final cleanup = () async {
+      try {
+        if (waits.isNotEmpty) {
+          await Future.wait(waits);
+        }
+        final ownerId = _reservedTargetOwners[lockKey];
+        final ownerTask = (ownerId != null && ownerId != task.id)
+            ? _findTask(ownerId)
+            : null;
+        final otherOwnsDestination = ownerId != null && ownerId != task.id;
+        final ownerLineage = ownerTask == null
+            ? const <String>{}
+            : _collectIdentityLineageKeys(ownerTask.identityKey);
+        final myAttemptOrder = _taskAttemptOrder[task.id] ?? 0;
+        final newerLiveTasks = ref.mounted
+            ? state
+                .where(
+                  (t) =>
+                      t.id != task.id &&
+                      t.direction == TransferDirection.download &&
+                      t.localPath == task.localPath &&
+                      t.status != TransferStatus.completed &&
+                      t.status != TransferStatus.cancelled &&
+                      (_taskAttemptOrder[t.id] ?? 0) > myAttemptOrder,
+                )
+                .toList(growable: false)
+            : const <TransferTask>[];
+        if (task.stagingPath != null) {
+          final sameStagingPath = (otherOwnsDestination &&
+                  (ownerTask == null ||
+                      ownerTask.stagingPath == task.stagingPath)) ||
+              newerLiveTasks.any((t) => t.stagingPath == task.stagingPath);
+          if (!sameStagingPath) {
+            await _deleteBestEffort(File(task.stagingPath!));
+          }
+        }
+        final targetFile = File(task.stagingPath ?? task.localPath);
+        for (final key in candidateKeys) {
+          final myTargetPath = targetFile.path;
+          final sameDeterministicStaging = (otherOwnsDestination &&
+                  (ownerTask == null ||
+                      ((ownerTask.stagingPath ?? ownerTask.localPath) ==
+                              myTargetPath &&
+                          ownerTask.remotePath == task.remotePath &&
+                          ownerLineage.contains(key)))) ||
+              newerLiveTasks.any(
+                (t) =>
+                    (t.stagingPath ?? t.localPath) == myTargetPath &&
+                    t.remotePath == task.remotePath &&
+                    _collectIdentityLineageKeys(t.identityKey).contains(key),
+              );
+          if (sameDeterministicStaging) continue;
+          final staging = PqcDriveGatewayAdapter.downloadStagingPaths(
+            targetFile: targetFile,
+            remotePath: task.remotePath,
+            identityKey: key,
+          );
+          // Preserve any valid established SHA-256 from staging metadata on the
+          // task BEFORE deleting metadata so cancelling a queued or failed task
+          // never discards digest provenance across a subsequent retry.
+          // Fail closed: keep metaFile whenever it cannot be read, parsed,
+          // validated, or safely latched onto the task.
+          var allowMetaDelete = true;
+          if (await staging.metaFile.exists()) {
+            allowMetaDelete = false;
+            try {
+              final decoded = jsonDecode(await staging.metaFile.readAsString());
+              if (decoded is Map<String, dynamic> &&
+                  decoded['identity_key'] == key &&
+                  decoded['remote_path'] == task.remotePath) {
+                final rawSha = decoded['content_sha256'];
+                if (rawSha == null) {
+                  allowMetaDelete = true;
+                } else if (rawSha is String) {
+                  final sha = rawSha.trim().toLowerCase();
+                  if (RegExp(r'^[0-9a-f]{64}$').hasMatch(sha)) {
+                    _updateTask(
+                      task.id,
+                      (t) => t.expectedContentSha256Hex == null
+                          ? t.copyWith(expectedContentSha256Hex: sha)
+                          : t,
+                      expectedGen: startGen,
+                    );
+                    final latchedTask =
+                        ref.mounted ? _findTask(task.id) : null;
+                    allowMetaDelete = startGen == _identityGeneration &&
+                        ref.mounted &&
+                        (latchedTask == null ||
+                            latchedTask.expectedContentSha256Hex != null);
+                  }
+                }
+              }
+            } on Object {
+              allowMetaDelete = false;
+            }
+          }
+          await _deleteBestEffort(staging.partFile);
+          if (allowMetaDelete) {
+            await _deleteBestEffort(staging.metaFile);
+          }
+        }
+      } finally {
+        final entries = _stagingCleanupBarriers[lockKey];
+        entries?.remove(cleanupEntry);
+        if (entries != null && entries.isEmpty) {
+          _stagingCleanupBarriers.remove(lockKey);
+        }
+        if (!cleanupDone.isCompleted) {
+          cleanupDone.complete();
+        }
+      }
+    }();
+    return cleanup;
   }
 
   bool _tryAcquireReservation(String lockKey, String taskId) {
@@ -135,10 +481,16 @@ final class TransferController extends Notifier<List<TransferTask>> {
     final gateway = ref.read(driveGatewayAdapterProvider);
     final active = gateway.routeSnapshot.identityKey;
     if (active.isNotEmpty) return active;
+    if (gateway.routeSnapshot.isConnected) return '';
     final settings = ref.read(settingsControllerProvider).value;
     final keyState = ref.read(authKeyControllerProvider).value;
     final keyId = keyState?.pqcBundle?.keyId ?? keyState?.identity?.fingerprintSha256;
-    if (settings == null) return '';
+    if (settings == null ||
+        settings.serverIdentityKey.isEmpty ||
+        keyId == null ||
+        keyId.isEmpty) {
+      return '';
+    }
     return composeConnectionIdentityKey(settings, keyId);
   }
 
@@ -163,9 +515,14 @@ final class TransferController extends Notifier<List<TransferTask>> {
         unawaited(bridge.cancelExport(task.id));
       }
       if (task.direction == TransferDirection.download &&
-          task.stagingPath != null &&
           task.status != TransferStatus.completed) {
-        unawaited(_deleteBestEffort(File(task.stagingPath!)));
+        final lockKey = _reservationKey(task.direction, task.localPath);
+        unawaited(_deleteDownloadPartFilesBestEffort(task, lockKey));
+      }
+      if (task.direction == TransferDirection.upload &&
+          task.deleteLocalSourceOnFinish &&
+          task.status == TransferStatus.cancelled) {
+        unawaited(_deleteBestEffort(File(task.localPath)));
       }
     }
     for (final token in _tokens.values) {
@@ -174,6 +531,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
     _tokens.clear();
     _reservedTargetOwners.clear();
     _rotatedIdentityAliases.clear();
+    _taskAttemptOrder.clear();
     state = const <TransferTask>[];
   }
 
@@ -195,12 +553,16 @@ final class TransferController extends Notifier<List<TransferTask>> {
         (expectedIdentityKey != null && expectedIdentityKey.isNotEmpty)
             ? expectedIdentityKey
             : activeAtStart;
+    if (boundIdentity.isEmpty) {
+      throw const IdentityChangedException('当前会话身份为空，拒绝加入上传队列');
+    }
     final file = File(localPath);
     if (!await file.exists()) {
       throw const SftpMetadataException('待上传文件不存在，无法加入队列');
     }
     final stat = await file.stat();
-    if (startGen != _identityGeneration ||
+    if (!ref.mounted ||
+        startGen != _identityGeneration ||
         _currentIdentityKey() != boundIdentity) {
       throw const IdentityChangedException();
     }
@@ -260,8 +622,12 @@ final class TransferController extends Notifier<List<TransferTask>> {
         (expectedIdentityKey != null && expectedIdentityKey.isNotEmpty)
             ? expectedIdentityKey
             : activeAtStart;
+    if (boundIdentity.isEmpty) {
+      throw const IdentityChangedException('当前会话身份为空，拒绝加入下载队列');
+    }
     final privateDir = await _resolveDownloadDirectory();
-    if (startGen != _identityGeneration ||
+    if (!ref.mounted ||
+        startGen != _identityGeneration ||
         _currentIdentityKey() != boundIdentity) {
       throw const IdentityChangedException();
     }
@@ -321,6 +687,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
       destinationDisplayName: destinationDisplayName,
       stagingPath: stagingPath,
     );
+    _taskAttemptOrder[taskId] = ++_attemptSeq;
     _fifoQueue.add(taskId);
     state = <TransferTask>[task, ...state];
     _pumpQueue();
@@ -343,8 +710,12 @@ final class TransferController extends Notifier<List<TransferTask>> {
 
   void cancelTask(String id) {
     final target = _findTask(id);
-    if (target != null &&
-        target.direction == TransferDirection.download &&
+    if (target == null ||
+        target.status == TransferStatus.completed ||
+        target.status == TransferStatus.cancelled) {
+      return;
+    }
+    if (target.direction == TransferDirection.download &&
         target.destinationTreeUri != null) {
       unawaited(ref.read(downloadDirectoryBridgeProvider).cancelExport(id));
     }
@@ -353,29 +724,22 @@ final class TransferController extends Notifier<List<TransferTask>> {
       token.cancel();
     } else {
       _fifoQueue.remove(id);
-      if (target != null) {
-        if (target.direction == TransferDirection.download &&
-            target.stagingPath != null) {
-          unawaited(_deleteBestEffort(File(target.stagingPath!)));
-        }
-        _releaseReservation(
-          _reservationKey(
-            target.direction,
-            target.direction == TransferDirection.upload
-                ? target.remotePath
-                : target.localPath,
-          ),
-          target.id,
-        );
-      }
-      _updateTask(
-        id,
-        (t) => t.copyWith(
-          status: TransferStatus.cancelled,
-          speedBytesPerSecond: 0,
-          completedAt: DateTime.now(),
-        ),
+      final lockKey = _reservationKey(
+        target.direction,
+        target.direction == TransferDirection.upload
+            ? target.remotePath
+            : target.localPath,
       );
+      if (target.direction == TransferDirection.upload) {
+        _tryDeleteRemoteUploadBestEffort(
+          target.serverUploadId,
+          target.identityKey,
+        );
+      } else {
+        unawaited(_deleteDownloadPartFilesBestEffort(target, lockKey));
+      }
+      _releaseReservation(lockKey, target.id);
+      _applyCancelledState(id);
     }
   }
 
@@ -387,8 +751,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
         target.status != TransferStatus.cancelled) {
       return;
     }
-    if (target.identityKey.isNotEmpty &&
-        !_matchesCurrentIdentity(target.identityKey)) {
+    if (!_matchesCurrentIdentity(target.identityKey)) {
       _updateTask(
         id,
         (t) => t.copyWith(
@@ -418,18 +781,25 @@ final class TransferController extends Notifier<List<TransferTask>> {
       );
       return;
     }
-    if (target.direction == TransferDirection.upload &&
+    final canResumeUpload = target.direction == TransferDirection.upload &&
         (target.status == TransferStatus.paused ||
             target.status == TransferStatus.failed) &&
-        (target.transferredBytes > 0 || target.serverUploadId != null)) {
+        (target.transferredBytes > 0 || target.serverUploadId != null);
+    if (canResumeUpload) {
       _resumeEligibleUploads.add(id);
     } else {
       _resumeEligibleUploads.remove(id);
     }
+    final resetUploadProgress =
+        target.direction == TransferDirection.upload && !canResumeUpload;
+    _taskAttemptOrder[id] = ++_attemptSeq;
     _updateTask(
       id,
       (t) => t.copyWith(
         status: TransferStatus.queued,
+        transferredBytes: resetUploadProgress ? 0 : t.transferredBytes,
+        clearServerUploadId: resetUploadProgress,
+        clearUploadSourceSha256: resetUploadProgress,
         clearError: true,
         clearCompletedAt: true,
         speedBytesPerSecond: 0,
@@ -441,11 +811,46 @@ final class TransferController extends Notifier<List<TransferTask>> {
     _pumpQueue();
   }
 
-  /// Removes strictly completed tasks while preserving failed/cancelled entries.
+  void _cleanupHistoryTasks(
+    Iterable<TransferTask> removed,
+    List<TransferTask> remaining,
+  ) {
+    final activeLocalPaths = remaining
+        .where((t) => t.direction == TransferDirection.upload)
+        .map((t) => t.localPath)
+        .toSet();
+    for (final task in removed) {
+      _uploadSourceFingerprints.remove(task.id);
+      _resumeEligibleUploads.remove(task.id);
+      _taskAttemptOrder.remove(task.id);
+      if (task.direction == TransferDirection.upload &&
+          task.deleteLocalSourceOnFinish &&
+          task.status == TransferStatus.cancelled &&
+          !activeLocalPaths.contains(task.localPath)) {
+        unawaited(_deleteBestEffort(File(task.localPath)));
+      }
+    }
+  }
+
+  /// Removes a single terminal history record (`completed` or `cancelled`).
+  void removeHistoryTask(String id) {
+    final target = _findTask(id);
+    if (target == null || !target.isHistoryRecord) return;
+    final remaining = state.where((t) => t.id != id).toList(growable: false);
+    state = remaining;
+    _cleanupHistoryTasks(<TransferTask>[target], remaining);
+  }
+
+  /// Removes terminal history records (`completed` and `cancelled`) while
+  /// preserving actionable local tasks (`queued`, `running`, `paused`, `failed`).
   void clearCompleted() {
-    state = state
-        .where((t) => t.status != TransferStatus.completed)
-        .toList(growable: false);
+    final removed =
+        state.where((t) => t.isHistoryRecord).toList(growable: false);
+    if (removed.isEmpty) return;
+    final remaining =
+        state.where((t) => !t.isHistoryRecord).toList(growable: false);
+    state = remaining;
+    _cleanupHistoryTasks(removed, remaining);
   }
 
   void _pumpQueue() {
@@ -484,10 +889,31 @@ final class TransferController extends Notifier<List<TransferTask>> {
 
     final gateway = ref.read(driveGatewayAdapterProvider);
     var keepReservation = false;
+    String? knownUploadId = initialTask.serverUploadId;
+    final cleanedUploadIds = <String>{};
+
+    void cleanupRemoteUploadOnce([String? explicitId]) {
+      if (initialTask.direction != TransferDirection.upload ||
+          startGen != _identityGeneration ||
+          !ref.mounted) {
+        return;
+      }
+      final liveTask = _findTask(initialTask.id);
+      final cleanupUploadId =
+          explicitId ?? knownUploadId ?? liveTask?.serverUploadId;
+      if (cleanupUploadId == null ||
+          cleanupUploadId.isEmpty ||
+          !cleanedUploadIds.add(cleanupUploadId)) {
+        return;
+      }
+      _tryDeleteRemoteUploadBestEffort(
+        cleanupUploadId,
+        liveTask?.identityKey ?? initialTask.identityKey,
+      );
+    }
 
     try {
-      if (initialTask.identityKey.isNotEmpty &&
-          !_matchesCurrentIdentity(initialTask.identityKey)) {
+      if (!_matchesCurrentIdentity(initialTask.identityKey)) {
         throw const IdentityChangedException();
       }
 
@@ -505,10 +931,18 @@ final class TransferController extends Notifier<List<TransferTask>> {
         final currentSha = resumeCheck.currentSha;
         final canReuseUploadId =
             resumeCheck.allowResume && initialTask.serverUploadId != null;
-        if (!canReuseUploadId) {
+        if (canReuseUploadId) {
+          knownUploadId = initialTask.serverUploadId;
+        } else {
+          final supersededId = initialTask.serverUploadId;
+          if (supersededId != null && supersededId.isNotEmpty) {
+            cleanupRemoteUploadOnce(supersededId);
+          }
+          knownUploadId = null;
           _updateTask(
             initialTask.id,
             (t) => t.copyWith(
+              transferredBytes: 0,
               clearServerUploadId: true,
               uploadSourceSha256Hex: currentSha,
             ),
@@ -524,6 +958,10 @@ final class TransferController extends Notifier<List<TransferTask>> {
           allowInitialResume: canReuseUploadId,
           expectedSourceSha256Hex: currentSha,
           onUploadIdAssigned: (uploadId) {
+            knownUploadId = uploadId;
+            if (token.isCancelled || startGen != _identityGeneration) {
+              return;
+            }
             _updateTask(
               initialTask.id,
               (t) => t.copyWith(
@@ -535,6 +973,8 @@ final class TransferController extends Notifier<List<TransferTask>> {
           },
           isCancelled: () => token.isCancelled || startGen != _identityGeneration,
           isPaused: () => token.isPaused,
+          registerStopListener: token.addStopListener,
+          unregisterStopListener: token.removeStopListener,
           onProgress: (transferred, total) {
             final elapsedSec = watch.elapsedMilliseconds / 1000.0;
             final speed = elapsedSec > 0 ? transferred / elapsedSec : 0.0;
@@ -550,88 +990,156 @@ final class TransferController extends Notifier<List<TransferTask>> {
           },
         );
       } else {
-        final watch = Stopwatch()..start();
-        final downloadTarget = File(initialTask.stagingPath ?? initialTask.localPath);
-        final finalBytes = await gateway.downloadFileWithResume(
+        final taskLineage =
+            _collectIdentityLineageKeys(initialTask.identityKey);
+        final taskTargetPath = initialTask.stagingPath ?? initialTask.localPath;
+        await _awaitDownloadPathQuiescent(
+          lockKey,
           remotePath: initialTask.remotePath,
-          targetFile: downloadTarget,
-          identityKey: initialTask.identityKey,
-          expectedContentSha256Hex: initialTask.expectedContentSha256Hex,
-          isCancelled: () => token.isCancelled || startGen != _identityGeneration,
-          isPaused: () => token.isPaused,
-          onProgress: (transferred, total) {
-            final elapsedSec = watch.elapsedMilliseconds / 1000.0;
-            final speed = elapsedSec > 0 ? transferred / elapsedSec : 0.0;
-            _updateTask(
-              initialTask.id,
-              (t) => t.copyWith(
-                transferredBytes: transferred,
-                totalBytes: total,
-                speedBytesPerSecond: speed,
-              ),
-              expectedGen: startGen,
-            );
-          },
+          targetPath: taskTargetPath,
+          stagingPath: initialTask.stagingPath,
+          identityLineage: taskLineage,
+          stopToken: token,
         );
-        if (token.isCancelled || startGen != _identityGeneration) {
-          await _deleteBestEffort(downloadTarget);
+        if (startGen != _identityGeneration || !ref.mounted) {
+          throw const IdentityChangedException();
+        }
+        if (token.isCancelled) {
           throw const TransferCancelledException();
         }
         if (token.isPaused) {
           throw const TransferPausedException();
         }
-        final treeUri = initialTask.destinationTreeUri;
-        String finalLocalPath = initialTask.localPath;
-        String finalFileName = initialTask.fileName;
-        String finalDisplayName = initialTask.destinationDisplayName;
-        if (treeUri != null && treeUri.isNotEmpty) {
-          final ({String exportedUri, String fileName, String displayName})
-              exported;
-          try {
-            exported =
-                await ref.read(downloadDirectoryBridgeProvider).exportFileToTree(
-                      exportId: initialTask.id,
-                      sourcePath: downloadTarget.path,
-                      treeUri: treeUri,
-                      fileName: initialTask.fileName,
-                      mimeType: guessMimeType(initialTask.fileName),
-                    );
-          } on PlatformException catch (err) {
-            if (err.code == 'EXPORT_CANCELLED' ||
-                token.isCancelled ||
-                startGen != _identityGeneration) {
-              throw const TransferCancelledException();
-            }
-            rethrow;
-          }
-          finalLocalPath = exported.exportedUri;
-          finalFileName = exported.fileName;
-          finalDisplayName = exported.displayName;
-        } else if (initialTask.stagingPath != null) {
-          finalLocalPath = await _moveFileToDestinationNoOverwrite(
-            source: downloadTarget,
-            destPath: initialTask.localPath,
-            taskId: initialTask.id,
-            isCancelled: () =>
-                token.isCancelled || startGen != _identityGeneration,
-            isPaused: () => token.isPaused,
-          );
-          finalFileName = p.basename(finalLocalPath);
-          final parentName = p.basename(p.dirname(finalLocalPath));
-          finalDisplayName =
-              parentName.isEmpty ? finalLocalPath : '$parentName/$finalFileName';
-        }
-        _updateTask(
-          initialTask.id,
-          (t) => t.copyWith(
-            fileName: finalFileName,
-            localPath: finalLocalPath,
-            destinationDisplayName: finalDisplayName,
-            transferredBytes: finalBytes,
-            totalBytes: finalBytes,
-          ),
-          expectedGen: startGen,
+        final opDone = Completer<void>();
+        final opEntry = (
+          taskId: initialTask.id,
+          remotePath: initialTask.remotePath,
+          targetPath: taskTargetPath,
+          stagingPath: initialTask.stagingPath,
+          identityLineage: taskLineage,
+          done: opDone.future,
         );
+        (_activeDownloadOps[lockKey] ??= []).add(opEntry);
+        final watch = Stopwatch()..start();
+        final downloadTarget = File(initialTask.stagingPath ?? initialTask.localPath);
+        try {
+          final latestExpectedSha =
+              _findTask(initialTask.id)?.expectedContentSha256Hex ??
+                  initialTask.expectedContentSha256Hex;
+          final finalBytes = await gateway.downloadFileWithResume(
+            remotePath: initialTask.remotePath,
+            targetFile: downloadTarget,
+            identityKey: initialTask.identityKey,
+            expectedContentSha256Hex: latestExpectedSha,
+            isCancelled: () => token.isCancelled || startGen != _identityGeneration,
+            isPaused: () => token.isPaused,
+            registerStopListener: token.addStopListener,
+            unregisterStopListener: token.removeStopListener,
+            onDigestEstablished: initialTask.expectedContentSha256Hex != null
+                ? null
+                : (sha256Hex) {
+                    _updateTask(
+                      initialTask.id,
+                      (t) => t.copyWith(expectedContentSha256Hex: sha256Hex),
+                      expectedGen: startGen,
+                    );
+                  },
+            onProgress: (transferred, total) {
+              final elapsedSec = watch.elapsedMilliseconds / 1000.0;
+              final speed = elapsedSec > 0 ? transferred / elapsedSec : 0.0;
+              _updateTask(
+                initialTask.id,
+                (t) => t.copyWith(
+                  transferredBytes: transferred,
+                  totalBytes: total,
+                  speedBytesPerSecond: speed,
+                ),
+                expectedGen: startGen,
+              );
+            },
+          );
+          if (token.isCancelled || startGen != _identityGeneration) {
+            if (startGen == _identityGeneration) {
+              await _deleteBestEffort(downloadTarget);
+            }
+            throw const TransferCancelledException();
+          }
+          if (token.isPaused) {
+            throw const TransferPausedException();
+          }
+          final treeUri = initialTask.destinationTreeUri;
+          String finalLocalPath = initialTask.localPath;
+          String finalFileName = initialTask.fileName;
+          String finalDisplayName = initialTask.destinationDisplayName;
+          if (treeUri != null && treeUri.isNotEmpty) {
+            final ({String exportedUri, String fileName, String displayName})
+                exported;
+            try {
+              exported =
+                  await ref.read(downloadDirectoryBridgeProvider).exportFileToTree(
+                        exportId: initialTask.id,
+                        sourcePath: downloadTarget.path,
+                        treeUri: treeUri,
+                        fileName: initialTask.fileName,
+                        mimeType: guessMimeType(initialTask.fileName),
+                      );
+            } on PlatformException catch (err) {
+              if (err.code == 'EXPORT_CANCELLED' ||
+                  token.isCancelled ||
+                  startGen != _identityGeneration) {
+                throw const TransferCancelledException();
+              }
+              rethrow;
+            }
+            finalLocalPath = exported.exportedUri;
+            finalFileName = exported.fileName;
+            finalDisplayName = exported.displayName;
+          } else if (initialTask.stagingPath != null) {
+            finalLocalPath = await _moveFileToDestinationNoOverwrite(
+              source: downloadTarget,
+              destPath: initialTask.localPath,
+              taskId: initialTask.id,
+              isCancelled: () =>
+                  token.isCancelled || startGen != _identityGeneration,
+              isPaused: () => token.isPaused,
+            );
+            finalFileName = p.basename(finalLocalPath);
+            final parentName = p.basename(p.dirname(finalLocalPath));
+            finalDisplayName =
+                parentName.isEmpty ? finalLocalPath : '$parentName/$finalFileName';
+          }
+          _updateTask(
+            initialTask.id,
+            (t) => t.copyWith(
+              fileName: finalFileName,
+              localPath: finalLocalPath,
+              destinationDisplayName: finalDisplayName,
+              transferredBytes: finalBytes,
+              totalBytes: finalBytes,
+            ),
+            expectedGen: startGen,
+          );
+        } on TransferPausedException {
+          rethrow;
+        } on TransferCancelledException {
+          rethrow;
+        } on Object {
+          if (!token.isCancelled &&
+              startGen == _identityGeneration &&
+              initialTask.stagingPath != null) {
+            await _deleteBestEffort(File(initialTask.stagingPath!));
+          }
+          rethrow;
+        } finally {
+          final ops = _activeDownloadOps[lockKey];
+          ops?.remove(opEntry);
+          if (ops != null && ops.isEmpty) {
+            _activeDownloadOps.remove(lockKey);
+          }
+          if (!opDone.isCompleted) {
+            opDone.complete();
+          }
+        }
       }
 
       _updateTask(
@@ -659,6 +1167,15 @@ final class TransferController extends Notifier<List<TransferTask>> {
         }
       }
     } on TransferPausedException {
+      if (token.isCancelled || startGen != _identityGeneration) {
+        if (initialTask.direction == TransferDirection.download &&
+            startGen == _identityGeneration) {
+          await _settleDownloadCleanup(initialTask, lockKey);
+        }
+        cleanupRemoteUploadOnce();
+        _applyCancelledState(initialTask.id, expectedGen: startGen);
+        return;
+      }
       keepReservation =
           initialTask.direction == TransferDirection.download &&
               startGen == _identityGeneration;
@@ -670,24 +1187,24 @@ final class TransferController extends Notifier<List<TransferTask>> {
         ),
         expectedGen: startGen,
       );
-    } on TransferCancelledException {
+    } on TransferCancelledException catch (err) {
       if (initialTask.direction == TransferDirection.download &&
-          initialTask.stagingPath != null) {
-        await _deleteBestEffort(File(initialTask.stagingPath!));
+          startGen == _identityGeneration) {
+        await _settleDownloadCleanup(initialTask, lockKey);
       }
-      _updateTask(
-        initialTask.id,
-        (t) => t.copyWith(
-          status: TransferStatus.cancelled,
-          speedBytesPerSecond: 0,
-          completedAt: DateTime.now(),
-        ),
-        expectedGen: startGen,
-      );
+      if (!err.remoteCleanupAttempted) {
+        cleanupRemoteUploadOnce();
+      }
+      _applyCancelledState(initialTask.id, expectedGen: startGen);
     } on Object catch (err) {
-      if (initialTask.direction == TransferDirection.download &&
-          initialTask.stagingPath != null) {
-        await _deleteBestEffort(File(initialTask.stagingPath!));
+      if (token.isCancelled || startGen != _identityGeneration) {
+        if (initialTask.direction == TransferDirection.download &&
+            startGen == _identityGeneration) {
+          await _settleDownloadCleanup(initialTask, lockKey);
+        }
+        cleanupRemoteUploadOnce();
+        _applyCancelledState(initialTask.id, expectedGen: startGen);
+        return;
       }
       _updateTask(
         initialTask.id,
@@ -700,7 +1217,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
         expectedGen: startGen,
       );
     } finally {
-      if (startGen == _identityGeneration) {
+      if (ref.mounted && startGen == _identityGeneration) {
         _tokens.remove(initialTask.id);
         if (!keepReservation) {
           _releaseReservation(lockKey, initialTask.id);
@@ -751,6 +1268,7 @@ final class TransferController extends Notifier<List<TransferTask>> {
   }
 
   TransferTask? _findTask(String id) {
+    if (!ref.mounted) return null;
     for (final t in state) {
       if (t.id == id) return t;
     }

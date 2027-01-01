@@ -47,6 +47,36 @@ final class ThumbnailResult {
   final File? file;
 }
 
+/// Lightweight cancellation handle for viewport thumbnail and snippet loads.
+final class ThumbnailCancelToken {
+  bool _cancelled = false;
+  final List<VoidCallback> _listeners = <VoidCallback>[];
+
+  bool get isCancelled => _cancelled;
+
+  void addListener(VoidCallback listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final snapshot = List<VoidCallback>.from(_listeners);
+    _listeners.clear();
+    for (final cb in snapshot) {
+      cb();
+    }
+  }
+}
+
 final class _QueuedJob {
   _QueuedJob({
     required this.generation,
@@ -57,6 +87,43 @@ final class _QueuedJob {
   final int generation;
   final Future<void> Function() run;
   final void Function() onCancelled;
+  bool started = false;
+}
+
+final class _FallbackWaiter {
+  _FallbackWaiter(this.completer);
+
+  final Completer<bool> completer;
+  bool cancelled = false;
+}
+
+final class _InFlightEntry<T> {
+  _InFlightEntry({
+    required this.generation,
+    required this.reqKey,
+  });
+
+  final int generation;
+  final String reqKey;
+  late final Future<T> future;
+  _QueuedJob? job;
+  _FallbackWaiter? fallbackWaiter;
+  final Set<ThumbnailCancelToken> tokens = <ThumbnailCancelToken>{};
+  final Map<ThumbnailCancelToken, VoidCallback> listeners =
+      <ThumbnailCancelToken, VoidCallback>{};
+  int anonymousSubscribers = 0;
+  bool settled = false;
+
+  bool get allCancelled => tokens.isEmpty && anonymousSubscribers == 0;
+
+  void detachAll() {
+    settled = true;
+    for (final entry in listeners.entries) {
+      entry.key.removeListener(entry.value);
+    }
+    listeners.clear();
+    tokens.clear();
+  }
 }
 
 final RegExp _kThumbSha256Hex = RegExp(r'^[0-9a-f]{64}$');
@@ -96,17 +163,20 @@ final class ThumbnailLoader {
     required this._gateway,
     this._isRelayRoute,
     this.maxConcurrentLoads = AppDefaults.maxConcurrentThumbnails,
+    this.maxConcurrentFallbacks = 2,
     this.maxAutoThumbnailBytes = AppDefaults.maxAutoThumbnailBytes,
     this.maxRelayThumbnailBytes = 4 * 1024 * 1024,
     this.maxSnippetSourceBytes = AppDefaults.maxTextSnippetBytes,
     this.snippetReadBytes = AppDefaults.textSnippetPreviewBytes,
     this.maxSnippetCacheEntries = 200,
-  }) : assert(maxConcurrentLoads >= 1);
+  })  : assert(maxConcurrentLoads >= 1),
+        assert(maxConcurrentFallbacks >= 1);
 
   final Future<DiskLruPreviewCache> Function() _cacheLoader;
   final DriveGatewayAdapter _gateway;
   final bool Function()? _isRelayRoute;
   final int maxConcurrentLoads;
+  final int maxConcurrentFallbacks;
   final int maxAutoThumbnailBytes;
   final int maxRelayThumbnailBytes;
   final int maxSnippetSourceBytes;
@@ -120,12 +190,15 @@ final class ThumbnailLoader {
   String _activeScopeKey = '';
   int _activeLoads = 0;
   int _peakConcurrentLoads = 0;
+  int _activeFallbacks = 0;
+  int _peakConcurrentFallbacks = 0;
   final Queue<_QueuedJob> _queue = Queue<_QueuedJob>();
+  final Queue<_FallbackWaiter> _fallbackWaitQueue = Queue<_FallbackWaiter>();
 
-  final Map<String, Future<ThumbnailResult>> _inFlightImages =
-      <String, Future<ThumbnailResult>>{};
-  final Map<String, Future<String?>> _inFlightSnippets =
-      <String, Future<String?>>{};
+  final Map<String, _InFlightEntry<ThumbnailResult>> _inFlightImages =
+      <String, _InFlightEntry<ThumbnailResult>>{};
+  final Map<String, _InFlightEntry<String?>> _inFlightSnippets =
+      <String, _InFlightEntry<String?>>{};
   final LinkedHashMap<String, String> _snippetCache =
       LinkedHashMap<String, String>();
   final Set<String> _failedInGeneration = <String>{};
@@ -149,6 +222,8 @@ final class ThumbnailLoader {
 
   int get activeGeneration => _generation;
   int get peakConcurrentLoads => _peakConcurrentLoads;
+  int get activeFallbacks => _activeFallbacks;
+  int get peakConcurrentFallbacks => _peakConcurrentFallbacks;
   int get pendingQueueLength => _queue.length;
   int get activeLoads => _activeLoads;
 
@@ -189,11 +264,113 @@ final class ThumbnailLoader {
   void _cancelPendingJobs() {
     _generation++;
     _failedInGeneration.clear();
+    for (final entry in _inFlightImages.values) {
+      entry.detachAll();
+    }
+    for (final entry in _inFlightSnippets.values) {
+      entry.detachAll();
+    }
     _inFlightImages.clear();
     _inFlightSnippets.clear();
     while (_queue.isNotEmpty) {
       final job = _queue.removeFirst();
       job.onCancelled();
+    }
+    while (_fallbackWaitQueue.isNotEmpty) {
+      final waiter = _fallbackWaitQueue.removeFirst();
+      waiter.cancelled = true;
+      if (!waiter.completer.isCompleted) {
+        waiter.completer.complete(false);
+      }
+    }
+  }
+
+  void _attachCancelToken<T>(
+    _InFlightEntry<T> entryState,
+    ThumbnailCancelToken? cancelToken,
+  ) {
+    if (cancelToken == null) {
+      entryState.anonymousSubscribers++;
+      return;
+    }
+    if (entryState.listeners.containsKey(cancelToken)) return;
+    entryState.tokens.add(cancelToken);
+    void onCancel() {
+      entryState.tokens.remove(cancelToken);
+      entryState.listeners.remove(cancelToken);
+      if (!entryState.settled && entryState.allCancelled) {
+        final fbWaiter = entryState.fallbackWaiter;
+        if (fbWaiter != null && !fbWaiter.cancelled) {
+          fbWaiter.cancelled = true;
+          _fallbackWaitQueue.remove(fbWaiter);
+          entryState.fallbackWaiter = null;
+          entryState.detachAll();
+          if (identical(_inFlightImages[entryState.reqKey], entryState)) {
+            _inFlightImages.remove(entryState.reqKey);
+          }
+          if (!fbWaiter.completer.isCompleted) {
+            fbWaiter.completer.complete(false);
+          }
+        }
+        final job = entryState.job;
+        if (job != null && !job.started && _queue.remove(job)) {
+          entryState.detachAll();
+          if (identical(_inFlightImages[entryState.reqKey], entryState)) {
+            _inFlightImages.remove(entryState.reqKey);
+          }
+          if (identical(_inFlightSnippets[entryState.reqKey], entryState)) {
+            _inFlightSnippets.remove(entryState.reqKey);
+          }
+          job.onCancelled();
+        }
+      }
+    }
+    entryState.listeners[cancelToken] = onCancel;
+    cancelToken.addListener(onCancel);
+  }
+
+  Future<bool> _acquireFallbackSlot(
+    int myGen,
+    _InFlightEntry<ThumbnailResult> entryState,
+  ) async {
+    if (_disposed || myGen != _generation || entryState.allCancelled) {
+      return false;
+    }
+    if (_activeFallbacks < maxConcurrentFallbacks) {
+      _activeFallbacks++;
+      if (_activeFallbacks > _peakConcurrentFallbacks) {
+        _peakConcurrentFallbacks = _activeFallbacks;
+      }
+      return true;
+    }
+    final waiter = _FallbackWaiter(Completer<bool>());
+    entryState.fallbackWaiter = waiter;
+    _fallbackWaitQueue.addLast(waiter);
+    final granted = await waiter.completer.future;
+    if (identical(entryState.fallbackWaiter, waiter)) {
+      entryState.fallbackWaiter = null;
+    }
+    return granted;
+  }
+
+  void _releaseFallbackSlot() {
+    while (_fallbackWaitQueue.isNotEmpty) {
+      final next = _fallbackWaitQueue.removeFirst();
+      if (_disposed || next.cancelled || next.completer.isCompleted) {
+        next.cancelled = true;
+        if (!next.completer.isCompleted) {
+          next.completer.complete(false);
+        }
+        continue;
+      }
+      if (_activeFallbacks > _peakConcurrentFallbacks) {
+        _peakConcurrentFallbacks = _activeFallbacks;
+      }
+      next.completer.complete(true);
+      return;
+    }
+    if (_activeFallbacks > 0) {
+      _activeFallbacks--;
     }
   }
 
@@ -220,9 +397,13 @@ final class ThumbnailLoader {
     RemoteFileEntry entry, {
     required String identityKey,
     int refreshEpoch = 0,
+    ThumbnailCancelToken? cancelToken,
   }) async {
     if (_disposed || entry.isDirectory || !_hasCanonicalStrongEtag(entry)) {
       return const ThumbnailResult.unavailable();
+    }
+    if (cancelToken?.isCancelled == true) {
+      return const ThumbnailResult.cancelled();
     }
 
     final knownSize = entry.sizeBytes;
@@ -237,20 +418,31 @@ final class ThumbnailLoader {
     }
 
     final existing = hasValidator ? _inFlightImages[reqKey] : null;
-    if (existing != null) return existing;
+    if (existing != null && !existing.settled) {
+      _attachCancelToken(existing, cancelToken);
+      return existing.future;
+    }
 
     final myGen = _generation;
+    final entryState = _InFlightEntry<ThumbnailResult>(
+      generation: myGen,
+      reqKey: reqKey,
+    );
+    _attachCancelToken(entryState, cancelToken);
     final future = _loadImageInternal(
       entry: entry,
       identityKey: identityKey,
       reqKey: reqKey,
       myGen: myGen,
+      entryState: entryState,
     );
+    entryState.future = future;
     if (hasValidator) {
-      _inFlightImages[reqKey] = future;
+      _inFlightImages[reqKey] = entryState;
     }
     return future.whenComplete(() {
-      if (_inFlightImages[reqKey] == future) {
+      entryState.detachAll();
+      if (_inFlightImages[reqKey] == entryState) {
         _inFlightImages.remove(reqKey);
       }
     });
@@ -264,6 +456,7 @@ final class ThumbnailLoader {
     required String identityKey,
     required String reqKey,
     required int myGen,
+    required _InFlightEntry<ThumbnailResult> entryState,
   }) async {
     final DiskLruPreviewCache cache;
     try {
@@ -272,7 +465,7 @@ final class ThumbnailLoader {
       return const ThumbnailResult.unavailable();
     }
 
-    if (_disposed || myGen != _generation) {
+    if (_disposed || myGen != _generation || entryState.allCancelled) {
       return const ThumbnailResult.cancelled();
     }
 
@@ -287,38 +480,42 @@ final class ThumbnailLoader {
         contentSha256: entry.contentSha256,
       );
       final hit = await cache.getSelfHashedFile(thumbKey);
+      if (_disposed || myGen != _generation || entryState.allCancelled) {
+        return const ThumbnailResult.cancelled();
+      }
       if (hit != null) {
         return ThumbnailResult.loaded(hit);
       }
     }
 
-    if (_disposed || myGen != _generation) {
+    if (_disposed || myGen != _generation || entryState.allCancelled) {
       return const ThumbnailResult.cancelled();
     }
 
     final completer = Completer<ThumbnailResult>();
-    _enqueue(
-      _QueuedJob(
-        generation: myGen,
-        onCancelled: () {
-          if (!completer.isCompleted) {
-            completer.complete(const ThumbnailResult.cancelled());
-          }
-        },
-        run: () async {
-          final result = await _fetchAndCacheImage(
-            entry: entry,
-            cache: cache,
-            identityKey: identityKey,
-            reqKey: reqKey,
-            myGen: myGen,
-          );
-          if (!completer.isCompleted) {
-            completer.complete(result);
-          }
-        },
-      ),
+    final job = _QueuedJob(
+      generation: myGen,
+      onCancelled: () {
+        if (!completer.isCompleted) {
+          completer.complete(const ThumbnailResult.cancelled());
+        }
+      },
+      run: () async {
+        final result = await _fetchAndCacheImage(
+          entry: entry,
+          cache: cache,
+          identityKey: identityKey,
+          reqKey: reqKey,
+          myGen: myGen,
+          entryState: entryState,
+        );
+        if (!completer.isCompleted) {
+          completer.complete(result);
+        }
+      },
     );
+    entryState.job = job;
+    _enqueue(job);
     return completer.future;
   }
 
@@ -328,8 +525,13 @@ final class ThumbnailLoader {
     required String identityKey,
     required String reqKey,
     required int myGen,
+    required _InFlightEntry<ThumbnailResult> entryState,
   }) async {
+    bool isAllCancelled() => entryState.allCancelled;
     try {
+      if (_disposed || myGen != _generation || isAllCancelled()) {
+        return const ThumbnailResult.cancelled();
+      }
       final knownSize = entry.sizeBytes;
       final thumbKey = (knownSize != null && _hasReliableThumbValidator(entry))
           ? cache.buildCacheKey(
@@ -350,7 +552,7 @@ final class ThumbnailLoader {
         maxPx: AppDefaults.thumbnailDecodeWidth,
         quality: AppDefaults.thumbnailQuality,
       );
-      if (_disposed || myGen != _generation) {
+      if (_disposed || myGen != _generation || isAllCancelled()) {
         return const ThumbnailResult.cancelled();
       }
       if (serverThumb != null) {
@@ -365,7 +567,7 @@ final class ThumbnailLoader {
         if (serverThumb.bytes.isEmpty ||
             serverThumb.snapshotReliable != entry.snapshotReliable ||
             !strongValid) {
-          _markFailed(reqKey, myGen);
+          _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
           return const ThumbnailResult.unavailable();
         }
         if (entry.snapshotReliable && thumbKey != null) {
@@ -393,31 +595,51 @@ final class ThumbnailLoader {
       if (knownSize != null && knownSize > _effectiveMaxThumbnailBytes) {
         return const ThumbnailResult.oversized();
       }
-      final file = await fetchGatewayFileToPreviewCache(
-        entry: entry,
-        cache: cache,
-        gateway: _gateway,
-        identityKey: identityKey,
-        maxBytes: _effectiveMaxThumbnailBytes,
-        requireMatchingEntryValidators: true,
-        isCancelled: () => _disposed || myGen != _generation,
-      );
-      if (_disposed || myGen != _generation) {
-        return const ThumbnailResult.cancelled();
+      final needsWeakFallbackLimit = !entry.snapshotReliable;
+      var acquiredFallback = false;
+      if (needsWeakFallbackLimit) {
+        acquiredFallback = await _acquireFallbackSlot(myGen, entryState);
+        if (!acquiredFallback) {
+          return const ThumbnailResult.cancelled();
+        }
       }
-      final downsampled = await _tryDownsampleToCache(
-        sourceFile: file,
-        cache: cache,
-        targetKey: thumbKey,
-        maxDimension: AppDefaults.thumbnailDecodeWidth,
-      );
-      return ThumbnailResult.loaded(downsampled ?? file);
+      try {
+        if (_disposed || myGen != _generation || isAllCancelled()) {
+          return const ThumbnailResult.cancelled();
+        }
+        final file = await fetchGatewayFileToPreviewCache(
+          entry: entry,
+          cache: cache,
+          gateway: _gateway,
+          identityKey: identityKey,
+          maxBytes: _effectiveMaxThumbnailBytes,
+          requireMatchingEntryValidators: true,
+          isCancelled: () => _disposed || myGen != _generation || isAllCancelled(),
+        );
+        if (_disposed || myGen != _generation) {
+          return const ThumbnailResult.cancelled();
+        }
+        final downsampled = await _tryDownsampleToCache(
+          sourceFile: file,
+          cache: cache,
+          targetKey: thumbKey,
+          maxDimension: AppDefaults.thumbnailDecodeWidth,
+        );
+        return ThumbnailResult.loaded(downsampled ?? file);
+      } finally {
+        if (acquiredFallback) {
+          _releaseFallbackSlot();
+        }
+      }
     } on PreviewSizeLimitException {
       return const ThumbnailResult.oversized();
     } on TransferCancelledException {
       return const ThumbnailResult.cancelled();
     } on Object {
-      _markFailed(reqKey, myGen);
+      if (_disposed || myGen != _generation || isAllCancelled()) {
+        return const ThumbnailResult.cancelled();
+      }
+      _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
       return const ThumbnailResult.unavailable();
     }
   }
@@ -528,8 +750,10 @@ final class ThumbnailLoader {
     RemoteFileEntry entry, {
     required String identityKey,
     int refreshEpoch = 0,
+    ThumbnailCancelToken? cancelToken,
   }) async {
     if (_disposed || entry.isDirectory) return null;
+    if (cancelToken?.isCancelled == true) return null;
     final spec = classifyDesktopFileType(entry);
     if (!spec.isTextSnippetEligible) return null;
     final knownSize = entry.sizeBytes;
@@ -549,34 +773,44 @@ final class ThumbnailLoader {
     if (_failedInGeneration.contains(reqKey)) return null;
 
     final existing = hasValidator ? _inFlightSnippets[reqKey] : null;
-    if (existing != null) return existing;
+    if (existing != null && !existing.settled) {
+      _attachCancelToken(existing, cancelToken);
+      return existing.future;
+    }
 
     final myGen = _generation;
     final completer = Completer<String?>();
     final future = completer.future;
+    final entryState = _InFlightEntry<String?>(
+      generation: myGen,
+      reqKey: reqKey,
+    )..future = future;
+    _attachCancelToken(entryState, cancelToken);
     if (hasValidator) {
-      _inFlightSnippets[reqKey] = future;
+      _inFlightSnippets[reqKey] = entryState;
     }
 
-    _enqueue(
-      _QueuedJob(
-        generation: myGen,
-        onCancelled: () {
-          if (!completer.isCompleted) completer.complete(null);
-        },
-        run: () async {
-          final text = await _fetchTextSnippet(
-            entry: entry,
-            reqKey: reqKey,
-            myGen: myGen,
-          );
-          if (!completer.isCompleted) completer.complete(text);
-        },
-      ),
+    final job = _QueuedJob(
+      generation: myGen,
+      onCancelled: () {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+      run: () async {
+        final text = await _fetchTextSnippet(
+          entry: entry,
+          reqKey: reqKey,
+          myGen: myGen,
+          entryState: entryState,
+        );
+        if (!completer.isCompleted) completer.complete(text);
+      },
     );
+    entryState.job = job;
+    _enqueue(job);
 
     return future.whenComplete(() {
-      if (_inFlightSnippets[reqKey] == future) {
+      entryState.detachAll();
+      if (_inFlightSnippets[reqKey] == entryState) {
         _inFlightSnippets.remove(reqKey);
       }
     });
@@ -586,35 +820,37 @@ final class ThumbnailLoader {
     required RemoteFileEntry entry,
     required String reqKey,
     required int myGen,
+    required _InFlightEntry<String?> entryState,
   }) async {
+    bool isAllCancelled() => entryState.allCancelled;
     try {
-      if (_disposed || myGen != _generation) return null;
+      if (_disposed || myGen != _generation || isAllCancelled()) return null;
       final res = await _gateway.readRange(
         path: entry.fullPath,
         offset: 0,
         length: snippetReadBytes,
       );
-      if (_disposed || myGen != _generation) return null;
+      if (_disposed || myGen != _generation || isAllCancelled()) return null;
       if (res.bodySkippedOversized) return null;
       // Enforce snapshot mode agreement, size bounds, and validators
       // unconditionally BEFORE branching.
       if (res.snapshotReliable != entry.snapshotReliable) {
-        _markFailed(reqKey, myGen);
+        _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
         return null;
       }
       if (entry.sizeBytes != null &&
           res.totalSizeBytes != null &&
           res.totalSizeBytes != entry.sizeBytes) {
-        _markFailed(reqKey, myGen);
+        _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
         return null;
       }
       final bytes = res.requireBytes();
       if (bytes.isEmpty || bytes.contains(0)) {
-        _markFailed(reqKey, myGen);
+        _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
         return null;
       }
       if (entry.sizeBytes != null && bytes.length > entry.sizeBytes!) {
-        _markFailed(reqKey, myGen);
+        _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
         return null;
       }
       // Enforce declared SHA-256 agreement unconditionally across BOTH strong
@@ -622,7 +858,7 @@ final class ThumbnailLoader {
       final entrySha = entry.contentSha256?.toLowerCase();
       final resSha = res.contentSha256?.toLowerCase();
       if (entrySha != null && resSha != null && entrySha != resSha) {
-        _markFailed(reqKey, myGen);
+        _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
         return null;
       }
       final declaredSha = entrySha ?? resSha;
@@ -633,26 +869,26 @@ final class ThumbnailLoader {
         if (entry.strongEtag == null ||
             entry.strongEtag!.isEmpty ||
             res.strongEtag != entry.strongEtag) {
-          _markFailed(reqKey, myGen);
+          _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
           return null;
         }
         if (isFullBody && declaredSha != null) {
           if (!_kThumbSha256Hex.hasMatch(declaredSha) ||
               sha256.convert(bytes).toString() != declaredSha) {
-            _markFailed(reqKey, myGen);
+            _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
             return null;
           }
         }
         canCacheSnippet = true;
       } else {
         if (declaredSha == null || !_kThumbSha256Hex.hasMatch(declaredSha)) {
-          _markFailed(reqKey, myGen);
+          _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
           return null;
         }
         if (isFullBody) {
           final actualSha = sha256.convert(bytes).toString();
           if (actualSha != declaredSha) {
-            _markFailed(reqKey, myGen);
+            _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
             return null;
           }
           canCacheSnippet =
@@ -676,13 +912,13 @@ final class ThumbnailLoader {
       }
       return decoded;
     } on Object {
-      _markFailed(reqKey, myGen);
+      _markFailed(reqKey, myGen, isCancelled: isAllCancelled());
       return null;
     }
   }
 
-  void _markFailed(String reqKey, int myGen) {
-    if (myGen == _generation) {
+  void _markFailed(String reqKey, int myGen, {bool isCancelled = false}) {
+    if (!_disposed && myGen == _generation && !isCancelled) {
       _failedInGeneration.add(reqKey);
     }
   }
@@ -703,6 +939,7 @@ final class ThumbnailLoader {
         job.onCancelled();
         continue;
       }
+      job.started = true;
       _activeLoads++;
       if (_activeLoads > _peakConcurrentLoads) {
         _peakConcurrentLoads = _activeLoads;

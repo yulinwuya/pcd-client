@@ -104,7 +104,7 @@ T _requireField<T>(Map<String, dynamic> json, String key) {
 /// Minimal zero-codegen `dart:ffi` binding to `libpcd_pqc_core.so`.
 /// Enforces strict anti-dummy field validation, handle cleanup on partial
 /// failure, single-encode input zeroization, and optional worker-isolate I/O.
-final class PcdPqcFfi {
+class PcdPqcFfi {
   PcdPqcFfi({DynamicLibrary? library, this.libraryPath})
       : _lib = library ?? _openDefaultLibrary(libraryPath) {
     _version = _lib.lookupFunction<_PcdVersionNative, _PcdVersionDart>('pcd_version');

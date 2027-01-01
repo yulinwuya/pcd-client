@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -47,20 +48,81 @@ String? _parseStrongEtag(String? raw) {
 /// - Worker-isolate async FFI execution so UI isolate never blocks,
 /// - Android `DirectTunnelBridge` (`NET_CAPABILITY_NOT_VPN` + mandatory 16-byte token),
 /// - `LocalLoopbackRangeProxy` with 3-layer defense-in-depth (`Host`, capability TTL, `stop()`).
+enum _ChannelLane { control, bulkTransfer, thumbnail }
+
+enum _RefreshOutcome { refreshed, superseded, authFailed, transientFailed }
+
+final class _AuxWaiter {
+  _AuxWaiter({
+    required this.lane,
+    required this.completer,
+    required this.generation,
+    required this.globalLockGeneration,
+    required this.identityKey,
+    this.isCancelled,
+    this.isPaused,
+  });
+
+  final _ChannelLane lane;
+  final Completer<_ManagedChannel> completer;
+  final int generation;
+  final int globalLockGeneration;
+  String identityKey;
+  final bool Function()? isCancelled;
+  final bool Function()? isPaused;
+}
+
+final class _AuxDialTicket {
+  _AuxDialTicket({
+    required this.generation,
+    required this.identityKey,
+    required this.epoch,
+  });
+
+  final int generation;
+  final String identityKey;
+  final int epoch;
+}
+
+final class _InflightRefresh {
+  _InflightRefresh({
+    required this.generation,
+    required this.identityKey,
+    required this.failedToken,
+    required this.refreshEpoch,
+    required this.sessionSeq,
+    required this.future,
+  });
+
+  final int generation;
+  final String identityKey;
+  final String? failedToken;
+  final int refreshEpoch;
+  final int sessionSeq;
+  final Future<_RefreshOutcome> future;
+}
+
 final class _ManagedChannel {
   _ManagedChannel({
     required this.channel,
     required this.identityKey,
     required this.bridgeCloser,
+    this.isPrimary = false,
+    this.sessionSeq = 0,
   });
 
   final PinnedPqChannel channel;
   final String identityKey;
   final Future<void> Function()? bridgeCloser;
+  final bool isPrimary;
+  final int sessionSeq;
   Future<void> Function()? onDrained;
   int leases = 0;
   bool retired = false;
   bool closed = false;
+  int authRefreshingCount = 0;
+  bool get authRefreshing => authRefreshingCount > 0;
+  DateTime? lastReleasedAt;
 }
 
 final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
@@ -82,6 +144,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     this.maxReconnectAttempts = 5,
     this.useAsyncIsolates = true,
     @visibleForTesting this.allowLoopbackLanForTesting = false,
+    @visibleForTesting this.auxIdleTtl = const Duration(seconds: 120),
   })  : _directTunnelBridge =
             directTunnelBridge ?? MethodChannelDirectTunnelBridge(),
         _loopbackProxy = loopbackProxy ?? LocalLoopbackRangeProxy() {
@@ -90,6 +153,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       overwrite: false,
     );
   }
+
+  static const int _maxAuxChannels = 7;
+  static const int _maxBulkLeases = 2;
+  static const int _maxThumbLeases = 6;
+  static const int _maxConcurrentAuxDials = 3;
 
   final PcdPqcFfi _ffi;
   final PqcKeyBundleProvider _keyBundleProvider;
@@ -108,6 +176,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   final int maxReconnectAttempts;
   final bool useAsyncIsolates;
   final bool allowLoopbackLanForTesting;
+  final Duration auxIdleTtl;
 
   final StreamController<GatewayRouteSnapshot> _stateController =
       StreamController<GatewayRouteSnapshot>.broadcast();
@@ -118,6 +187,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   final Map<String, String> _pinnedServerMldsaBySpki = <String, String>{};
   final Set<String> _persistedScopedSpkis = <String>{};
   final List<_ManagedChannel> _retiredChannels = <_ManagedChannel>[];
+  final List<_ManagedChannel> _auxChannels = <_ManagedChannel>[];
+  final Queue<_AuxWaiter> _auxWaitQueue = Queue<_AuxWaiter>();
   final Map<String, String> _rotatedIdentityAliases = <String, String>{};
   Set<String> _lastSyncedLanEndpointsLower = <String>{};
   bool _syncedProvenanceLoaded = false;
@@ -125,13 +196,80 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
 
   GatewayRouteSnapshot _snapshot = GatewayRouteSnapshot.initial;
   _ManagedChannel? _activeManaged;
-  Future<PinnedPqChannel?>? _inflightFailover;
+  ({
+    int generation,
+    String identityKey,
+    int epoch,
+    Future<PinnedPqChannel?> future,
+  })? _inflightFailover;
+  _InflightRefresh? _inflightSessionRefresh;
+  Timer? _auxIdleTimer;
+  int _activeBulkLeases = 0;
+  int _activeThumbLeases = 0;
+  final Set<_AuxDialTicket> _activeAuxDials = <_AuxDialTicket>{};
+  int get _dialingAuxCount => _activeAuxDials
+      .where(
+        (d) =>
+            d.generation == _securityGeneration &&
+            d.identityKey == _activeIdentityKey &&
+            d.epoch == _epoch,
+      )
+      .length;
+  bool _auxDialPausedForFailure = false;
+  Object? _lastAuxDialError;
+  int _consecutiveAuxDialFailures = 0;
+  int _sessionSeq = 0;
+  int _refreshAttemptsOnEpisode = 0;
+  int _lastRefreshSessionSeq = -1;
+  int _validatingConnectEpoch = -1;
+  bool get _isConnectValidating =>
+      _validatingConnectEpoch != -1 && _validatingConnectEpoch == _epoch;
+  int _pinValidatingEpoch = -1;
+  bool get _isPinValidating =>
+      _pinValidatingEpoch != -1 && _pinValidatingEpoch == _epoch;
+  bool _rotationInFlight = false;
+  ({Object token, int generation, String identityKey})? _rotationCommitOwner;
+  bool get _rotationCommitting =>
+      _rotationCommitOwner != null &&
+      _rotationCommitOwner!.generation == _securityGeneration &&
+      _rotationCommitOwner!.identityKey == _activeIdentityKey;
+  Object? _activeConnectToken;
+  final Set<String> _supersededIdentityKeys = <String>{};
+  int _lockRequestSeq = 0;
+  Future<void>? _teardownInFlight;
+  bool _teardownIncludesGlobalZeroize = false;
+  Future<void>? _globalUpgradeInFlight;
+  static Future<void>? _globalZeroizeInFlight;
+  static int _globalLockGeneration = 0;
+
+  bool _isGlobalLockCurrent(int startGlobalLockGen) =>
+      _globalLockGeneration == startGlobalLockGen &&
+      _globalZeroizeInFlight == null;
+  final Map<int, Future<void>> _primarySerialTails = <int, Future<void>>{};
+  final Set<({int sessionHandle, Future<void> Function()? bridgeCloser})>
+      _provisionalChannels =
+      <({int sessionHandle, Future<void> Function()? bridgeCloser})>{};
+  // Reference cache for same-session aux dials and refreshes; clearing sets the
+  // reference to null only (immutable Dart String seeds cannot be zeroized in
+  // place; native key zeroization happens in `_ffi.zeroizeAll()` / session close).
+  DevicePqcKeyBundle? _activeSessionKeyBundle;
+
+  bool get _isSessionRefreshing {
+    final holder = _inflightSessionRefresh;
+    if (holder == null) return false;
+    return !_disposed &&
+        !_locked &&
+        holder.generation == _securityGeneration &&
+        holder.identityKey == _activeIdentityKey &&
+        holder.refreshEpoch == _epoch;
+  }
   AuthPrincipal? _currentPrincipal;
   String? _sessionToken;
   String _activeIdentityKey = '';
   bool _fsStrongSnapshot = false;
   int _epoch = 0;
   int _securityGeneration = 0;
+  int _trustConfigSeq = 0;
   bool _locked = false;
   bool _disposed = false;
 
@@ -146,6 +284,33 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
 
   Set<String> get blacklistedEndpoints =>
       Set<String>.unmodifiable(_blacklistedEndpoints);
+
+  @visibleForTesting
+  int get auxChannelCount => _auxChannels.length;
+
+  @visibleForTesting
+  int get activeBulkLeases => _activeBulkLeases;
+
+  @visibleForTesting
+  int get activeThumbLeases => _activeThumbLeases;
+
+  @visibleForTesting
+  int get dialingAuxCount => _dialingAuxCount;
+
+  @visibleForTesting
+  int get pendingAuxWaitersCount => _auxWaitQueue.length;
+
+  @visibleForTesting
+  int get provisionalChannelCount => _provisionalChannels.length;
+
+  @visibleForTesting
+  bool get isRotationInFlightForTesting => _rotationInFlight;
+
+  @visibleForTesting
+  int get securityGenerationForTesting => _securityGeneration;
+
+  @visibleForTesting
+  bool get isAuxIdleTimerActive => _auxIdleTimer?.isActive ?? false;
 
   @override
   GatewayRouteSnapshot get routeSnapshot => _snapshot;
@@ -244,11 +409,716 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     }
   }
 
+  Future<void> _drainProvisionalChannels() async {
+    if (_provisionalChannels.isEmpty) return;
+    final items =
+        List<({int sessionHandle, Future<void> Function()? bridgeCloser})>.from(
+      _provisionalChannels,
+    );
+    _provisionalChannels.clear();
+    for (final item in items) {
+      _ffi.closeSession(item.sessionHandle);
+    }
+    await Future.wait(
+      items.map((item) => _closeBridgeCloser(item.bridgeCloser)),
+    );
+  }
+
+  Future<T> _runPrimarySerial<T>(
+    int generation,
+    Future<T> Function() action, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) {
+    final prev = _primarySerialTails[generation];
+    final done = Completer<void>();
+    final mine = done.future;
+    _primarySerialTails[generation] = mine;
+    void releaseSlot() {
+      if (identical(_primarySerialTails[generation], mine)) {
+        final _ = _primarySerialTails.remove(generation);
+      }
+      if (!done.isCompleted) done.complete();
+    }
+
+    Future<T> run() async {
+      var handedOff = false;
+      var prevDone = prev == null;
+      try {
+        if (prev != null) {
+          // Wake queued transfers immediately on cancel/pause while keeping the
+          // serial chain anchored on `prev` so later requests never overtake it.
+          final stopWake = Completer<void>();
+          void onStop() {
+            if (!stopWake.isCompleted) stopWake.complete();
+          }
+          final hasStop = registerStopListener != null;
+          if (hasStop) registerStopListener(onStop);
+          try {
+            if (isCancelled?.call() == true) {
+              handedOff = true;
+              unawaited(
+                prev.then<void>((_) {}, onError: (Object _) {}).whenComplete(releaseSlot),
+              );
+              throw const TransferCancelledException();
+            }
+            if (isPaused?.call() == true) {
+              handedOff = true;
+              unawaited(
+                prev.then<void>((_) {}, onError: (Object _) {}).whenComplete(releaseSlot),
+              );
+              throw const TransferPausedException();
+            }
+            final precedingFinished = await Future.any<bool>(<Future<bool>>[
+              prev.then<bool>((_) => true, onError: (Object _) => true),
+              if (hasStop) stopWake.future.then<bool>((_) => false),
+            ]);
+            if (!precedingFinished) {
+              // Keep the serial tail anchored on `prev` so queued followers cannot overtake it.
+              handedOff = true;
+              unawaited(
+                prev.then<void>((_) {}, onError: (Object _) {}).whenComplete(releaseSlot),
+              );
+              if (isPaused?.call() == true && isCancelled?.call() != true) {
+                throw const TransferPausedException();
+              }
+              throw const TransferCancelledException();
+            }
+            prevDone = true;
+          } finally {
+            if (hasStop) unregisterStopListener?.call(onStop);
+          }
+        }
+        if (isCancelled?.call() == true) {
+          throw const TransferCancelledException();
+        }
+        if (isPaused?.call() == true) {
+          throw const TransferPausedException();
+        }
+        return await action();
+      } finally {
+        if (!handedOff) {
+          if (prev != null && !prevDone) {
+            unawaited(
+              prev.then<void>((_) {}, onError: (Object _) {}).whenComplete(releaseSlot),
+            );
+          } else {
+            releaseSlot();
+          }
+        }
+      }
+    }
+    return run();
+  }
+
+  void _stopAuxIdleTimer() {
+    _auxIdleTimer?.cancel();
+    _auxIdleTimer = null;
+  }
+
+  bool _hasIdleAuxChannel() =>
+      _auxChannels.any((c) => !c.retired && !c.closed && c.leases <= 0);
+
+  void _ensureAuxIdleTimer() {
+    if (_disposed) return;
+    DateTime? oldestReleasedAt;
+    for (final ch in _auxChannels) {
+      if (ch.retired || ch.closed || ch.leases > 0) continue;
+      final released = ch.lastReleasedAt ?? DateTime.now();
+      if (oldestReleasedAt == null || released.isBefore(oldestReleasedAt)) {
+        oldestReleasedAt = released;
+      }
+    }
+    if (oldestReleasedAt == null) {
+      _stopAuxIdleTimer();
+      return;
+    }
+    _auxIdleTimer?.cancel();
+    final elapsed = DateTime.now().difference(oldestReleasedAt);
+    final remaining = auxIdleTtl - elapsed;
+    final delay = remaining.isNegative ? Duration.zero : remaining;
+    _auxIdleTimer = Timer(delay, _evictIdleAuxChannels);
+  }
+
+  void _evictIdleAuxChannels() {
+    _auxIdleTimer = null;
+    if (_disposed) return;
+    final now = DateTime.now();
+    final stale = <_ManagedChannel>[];
+    for (final ch in _auxChannels) {
+      if (ch.retired || ch.closed || ch.leases > 0) continue;
+      final released = ch.lastReleasedAt ?? now;
+      if (now.difference(released) >= auxIdleTtl) {
+        stale.add(ch);
+      }
+    }
+    for (final ch in stale) {
+      _auxChannels.remove(ch);
+      unawaited(_retireManaged(ch, forceClose: true));
+    }
+    _ensureAuxIdleTimer();
+  }
+
+  void _failAllAuxWaiters(Object error) {
+    while (_auxWaitQueue.isNotEmpty) {
+      final waiter = _auxWaitQueue.removeFirst();
+      if (!waiter.completer.isCompleted) {
+        waiter.completer.completeError(error);
+      }
+    }
+  }
+
+  void _failMatchingAuxWaiters(
+    Object error, {
+    required int generation,
+    required String identityKey,
+  }) {
+    final kept = Queue<_AuxWaiter>();
+    while (_auxWaitQueue.isNotEmpty) {
+      final waiter = _auxWaitQueue.removeFirst();
+      if (waiter.completer.isCompleted) continue;
+      if (waiter.generation == generation && waiter.identityKey == identityKey) {
+        waiter.completer.completeError(error);
+      } else {
+        kept.addLast(waiter);
+      }
+    }
+    _auxWaitQueue.addAll(kept);
+  }
+
+  bool _canGrantLane(_ChannelLane lane) => switch (lane) {
+        _ChannelLane.bulkTransfer =>
+          _activeBulkLeases < _maxBulkLeases &&
+              (_activeBulkLeases + _activeThumbLeases) < _maxAuxChannels,
+        _ChannelLane.thumbnail =>
+          _activeThumbLeases < _maxThumbLeases &&
+              (_activeBulkLeases + _activeThumbLeases) < _maxAuxChannels,
+        _ChannelLane.control => true,
+      };
+
+  _ManagedChannel? _takeIdleAuxChannel() {
+    for (final ch in _auxChannels) {
+      if (!ch.retired && !ch.closed && ch.leases == 0) {
+        return ch;
+      }
+    }
+    return null;
+  }
+
+  void _grantAuxChannel(_ManagedChannel ch, _ChannelLane lane) {
+    ch.leases++;
+    ch.lastReleasedAt = null;
+    if (lane == _ChannelLane.bulkTransfer) {
+      _activeBulkLeases++;
+    } else if (lane == _ChannelLane.thumbnail) {
+      _activeThumbLeases++;
+    }
+    if (!_hasIdleAuxChannel()) {
+      _stopAuxIdleTimer();
+    }
+  }
+
+  void _releaseAuxLease(_ManagedChannel ch, _ChannelLane lane) {
+    if (lane == _ChannelLane.bulkTransfer && _activeBulkLeases > 0) {
+      _activeBulkLeases--;
+    } else if (lane == _ChannelLane.thumbnail && _activeThumbLeases > 0) {
+      _activeThumbLeases--;
+    }
+    ch.leases--;
+    if (ch.retired || ch.closed) {
+      if (ch.leases <= 0 && !ch.closed) {
+        final drainedCb = ch.onDrained;
+        ch.onDrained = null;
+        unawaited(_closeManaged(ch));
+        if (drainedCb != null) {
+          unawaited(drainedCb());
+        }
+      }
+    } else if (ch.leases <= 0) {
+      ch.lastReleasedAt = DateTime.now();
+      _ensureAuxIdleTimer();
+    }
+    _dispatchAuxWaiters();
+  }
+
+  void _pruneStoppedAuxWaiters() {
+    if (_auxWaitQueue.isEmpty) return;
+    final kept = Queue<_AuxWaiter>();
+    while (_auxWaitQueue.isNotEmpty) {
+      final candidate = _auxWaitQueue.removeFirst();
+      if (candidate.completer.isCompleted) continue;
+      if (candidate.isCancelled?.call() == true) {
+        candidate.completer.completeError(const TransferCancelledException());
+        continue;
+      }
+      if (candidate.isPaused?.call() == true) {
+        candidate.completer.completeError(const TransferPausedException());
+        continue;
+      }
+      kept.addLast(candidate);
+    }
+    _auxWaitQueue.addAll(kept);
+  }
+
+  void _dispatchAuxWaiters() {
+    // Always prune cancelled/paused waiters BEFORE checking refresh or idle pool
+    // so stopped callers never remain queued in an empty pool.
+    _pruneStoppedAuxWaiters();
+    if (_globalZeroizeInFlight != null) {
+      _failAllAuxWaiters(const IdentityChangedException('连接期间应用已全局锁定清零'));
+      return;
+    }
+    if (_auxWaitQueue.isNotEmpty) {
+      final kept = <_AuxWaiter>[];
+      while (_auxWaitQueue.isNotEmpty) {
+        final waiter = _auxWaitQueue.removeFirst();
+        if (waiter.completer.isCompleted) continue;
+        if (waiter.globalLockGeneration != _globalLockGeneration) {
+          waiter.completer.completeError(
+            const IdentityChangedException('连接期间应用已全局锁定清零'),
+          );
+          continue;
+        }
+        kept.add(waiter);
+      }
+      _auxWaitQueue.addAll(kept);
+    }
+    if (_disposed ||
+        _locked ||
+        !_snapshot.isConnected ||
+        _isSessionRefreshing ||
+        _rotationCommitting ||
+        _isConnectValidating) {
+      return;
+    }
+    while (_auxWaitQueue.isNotEmpty) {
+      final idle = _takeIdleAuxChannel();
+      if (idle == null) break;
+      _AuxWaiter? chosen;
+      final skipped = <_AuxWaiter>[];
+      while (_auxWaitQueue.isNotEmpty) {
+        final candidate = _auxWaitQueue.removeFirst();
+        if (candidate.completer.isCompleted) continue;
+        if (candidate.isCancelled?.call() == true) {
+          candidate.completer.completeError(const TransferCancelledException());
+          continue;
+        }
+        if (candidate.isPaused?.call() == true) {
+          candidate.completer.completeError(const TransferPausedException());
+          continue;
+        }
+        if (_canGrantLane(candidate.lane)) {
+          chosen = candidate;
+          break;
+        }
+        skipped.add(candidate);
+      }
+      for (var i = skipped.length - 1; i >= 0; i--) {
+        _auxWaitQueue.addFirst(skipped[i]);
+      }
+      if (chosen == null) break;
+      _grantAuxChannel(idle, chosen.lane);
+      chosen.completer.complete(idle);
+    }
+    if (_auxWaitQueue.isNotEmpty) {
+      _maybeDialAuxChannel();
+    }
+  }
+
+  int _liveAuxCount() =>
+      _auxChannels.where((c) => !c.retired && !c.closed).length;
+
+  int _idleAuxCount() =>
+      _auxChannels.where((c) => !c.retired && !c.closed && c.leases == 0).length;
+
+  void _maybeDialAuxChannel() {
+    if (_disposed ||
+        _locked ||
+        _globalZeroizeInFlight != null ||
+        !_snapshot.isConnected ||
+        _isSessionRefreshing ||
+        _rotationCommitting ||
+        _isConnectValidating ||
+        _auxWaitQueue.isEmpty ||
+        _auxDialPausedForFailure) {
+      return;
+    }
+    if (_liveAuxCount() > 0 && _consecutiveAuxDialFailures >= 3) {
+      return;
+    }
+    final primary = _activeManaged;
+    final token = _sessionToken;
+    if (primary == null ||
+        primary.retired ||
+        primary.closed ||
+        token == null ||
+        token.isEmpty) {
+      return;
+    }
+    var eligibleWaiters = 0;
+    for (final waiter in _auxWaitQueue) {
+      if (waiter.completer.isCompleted) continue;
+      if (waiter.isCancelled?.call() == true ||
+          waiter.isPaused?.call() == true) {
+        continue;
+      }
+      if (_canGrantLane(waiter.lane)) {
+        eligibleWaiters++;
+      }
+    }
+    if (eligibleWaiters == 0) return;
+
+    while (_liveAuxCount() + _dialingAuxCount < _maxAuxChannels &&
+        _dialingAuxCount < _maxConcurrentAuxDials &&
+        _idleAuxCount() + _dialingAuxCount < eligibleWaiters) {
+      final ticket = _AuxDialTicket(
+        generation: _securityGeneration,
+        identityKey: _activeIdentityKey,
+        epoch: _epoch,
+      );
+      _activeAuxDials.add(ticket);
+      unawaited(
+        _dialOneAuxChannel(
+          ticket: ticket,
+          endpoint: EndpointAddress.parse(primary.channel.endpoint),
+          routeKind: primary.channel.routeKind,
+          serverSpkiSha256: primary.channel.verifiedSpkiSha256,
+          expectedServerMldsa65Sha256: primary.channel.serverMldsa65Sha256,
+          dialEpoch: ticket.epoch,
+          dialGen: ticket.generation,
+          dialIdentity: ticket.identityKey,
+          dialToken: token,
+          dialSessionSeq: _sessionSeq,
+        ),
+      );
+    }
+  }
+
+  Future<DevicePqcKeyBundle?> _resolveSessionKeyBundle({
+    required String serverSpkiSha256,
+    required String expectedIdentity,
+  }) async {
+    final cached = _activeSessionKeyBundle;
+    if (cached != null &&
+        _composeIdentityKey(serverSpkiSha256, cached.keyId) == expectedIdentity) {
+      return cached;
+    }
+    return _keyBundleProvider();
+  }
+
+  Future<void> _dialOneAuxChannel({
+    required _AuxDialTicket ticket,
+    required EndpointAddress endpoint,
+    required PqRouteKind routeKind,
+    required String serverSpkiSha256,
+    required String expectedServerMldsa65Sha256,
+    required int dialEpoch,
+    required int dialGen,
+    required String dialIdentity,
+    required String dialToken,
+    required int dialSessionSeq,
+  }) async {
+    final startGlobalLockGen = _globalLockGeneration;
+    bool isStillCurrent() =>
+        !_disposed &&
+        !_locked &&
+        _snapshot.isConnected &&
+        _epoch == dialEpoch &&
+        _securityGeneration == dialGen &&
+        _activeIdentityKey == dialIdentity &&
+        _sessionToken == dialToken &&
+        _sessionSeq == dialSessionSeq &&
+        _isGlobalLockCurrent(startGlobalLockGen);
+
+    bool isStillSameGenIdentity() =>
+        !_disposed &&
+        !_locked &&
+        _securityGeneration == dialGen &&
+        _activeIdentityKey == dialIdentity &&
+        _isGlobalLockCurrent(startGlobalLockGen);
+
+    bool isRefreshEpisodeCurrent(int refreshEpoch, int refreshSessionSeq) =>
+        !_disposed &&
+        !_locked &&
+        _snapshot.isConnected &&
+        _securityGeneration == dialGen &&
+        _activeIdentityKey == dialIdentity &&
+        _epoch == refreshEpoch &&
+        _sessionSeq == refreshSessionSeq &&
+        dialSessionSeq == refreshSessionSeq &&
+        _isGlobalLockCurrent(startGlobalLockGen);
+
+    Object? dialErr;
+    var terminalErr = false;
+    var handledAuthRefresh = false;
+    try {
+      final keys = await _resolveSessionKeyBundle(
+        serverSpkiSha256: serverSpkiSha256,
+        expectedIdentity: dialIdentity,
+      );
+      if (!isStillCurrent()) return;
+      if (keys == null) {
+        terminalErr = true;
+        throw const IdentityChangedException('当前会话缺少可用设备密钥，已中止辅助建连');
+      }
+      if (_composeIdentityKey(serverSpkiSha256, keys.keyId) != dialIdentity) {
+        terminalErr = true;
+        throw const IdentityChangedException('辅助通道密钥与当前会话身份不一致');
+      }
+      final dialed = await _dialVerifiedEndpoint(
+        endpoint: endpoint,
+        routeKind: routeKind,
+        serverSpkiSha256: serverSpkiSha256,
+        expectedServerMldsa65Sha256: expectedServerMldsa65Sha256,
+        keys: keys,
+        proxyMode: _lastProxyMode,
+        timeout: routeKind == PqRouteKind.lanDirect
+            ? lanProbeTimeout
+            : wanConnectTimeout,
+        expectedEpoch: dialEpoch,
+        existingSessionToken: dialToken,
+        expectedGlobalLockGen: startGlobalLockGen,
+      );
+      if (!isStillCurrent() ||
+          dialed.outcome.keyId.toLowerCase() != keys.keyId.toLowerCase() ||
+          dialed.outcome.sessionToken != dialToken ||
+          _liveAuxCount() >= _maxAuxChannels) {
+        final identityOrTokenMismatch = isStillCurrent() &&
+            (dialed.outcome.keyId.toLowerCase() != keys.keyId.toLowerCase() ||
+                dialed.outcome.sessionToken != dialToken);
+        _ffi.closeSession(dialed.outcome.channel.sessionHandle);
+        await _closeBridgeCloser(dialed.bridgeCloser);
+        if (identityOrTokenMismatch) {
+          terminalErr = true;
+          throw const IdentityChangedException('辅助通道握手身份或令牌与当前会话不一致');
+        }
+        return;
+      }
+      final aux = _ManagedChannel(
+        channel: dialed.outcome.channel,
+        identityKey: dialIdentity,
+        bridgeCloser: dialed.bridgeCloser,
+        isPrimary: false,
+        sessionSeq: dialSessionSeq,
+      )..lastReleasedAt = DateTime.now();
+      _auxChannels.add(aux);
+      _consecutiveAuxDialFailures = 0;
+      _auxDialPausedForFailure = false;
+      _lastAuxDialError = null;
+      _ensureAuxIdleTimer();
+    } on PqcCoreException catch (err) {
+      final existingRefresh = _inflightSessionRefresh;
+      final matchesActiveRefresh = existingRefresh != null &&
+          existingRefresh.generation == dialGen &&
+          existingRefresh.identityKey == dialIdentity &&
+          existingRefresh.failedToken == dialToken &&
+          existingRefresh.refreshEpoch == _epoch &&
+          existingRefresh.sessionSeq == _sessionSeq;
+      if (err.errorCode == 'AUTH_REJECTED' &&
+          err.httpStatus == HttpStatus.unauthorized &&
+          (isStillCurrent() ||
+              (isStillSameGenIdentity() && matchesActiveRefresh))) {
+        // Release dial slot before awaiting refresh so superseded/slow refreshes
+        // never starve subsequent session dials.
+        _activeAuxDials.remove(ticket);
+        final refreshResult = await _refreshOrJoinForAux401(
+          callGen: dialGen,
+          callIdentity: dialIdentity,
+          callToken: dialToken,
+          callSessionSeq: dialSessionSeq,
+        );
+        if (refreshResult == null) {
+          terminalErr = true;
+          dialErr = err;
+        } else {
+          handledAuthRefresh = true;
+          final isSameRefreshOwner = isRefreshEpisodeCurrent(
+            refreshResult.refreshEpoch,
+            refreshResult.sessionSeq,
+          );
+          if ((refreshResult.outcome == _RefreshOutcome.authFailed ||
+                  refreshResult.outcome == _RefreshOutcome.transientFailed) &&
+              isSameRefreshOwner) {
+            _failMatchingAuxWaiters(
+              err,
+              generation: dialGen,
+              identityKey: dialIdentity,
+            );
+          }
+        }
+      } else {
+        dialErr = err;
+        if (_isVerificationFailure(err)) {
+          final isTransientAuthHttp = err.errorCode == 'AUTH_REJECTED' &&
+              (err.httpStatus == HttpStatus.tooManyRequests ||
+                  err.httpStatus == HttpStatus.serviceUnavailable ||
+                  err.httpStatus == HttpStatus.badGateway ||
+                  err.httpStatus == HttpStatus.gatewayTimeout);
+          if (!isTransientAuthHttp) {
+            terminalErr = true;
+          }
+        }
+      }
+    } on IdentityChangedException catch (err) {
+      dialErr = err;
+      terminalErr = true;
+    } on Object catch (err) {
+      dialErr = err;
+    } finally {
+      _activeAuxDials.remove(ticket);
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        // Stop redispatching unchanged waiters once a global zeroize barrier
+        // starts or advances so cached-key dials cannot spin the microtask queue.
+        _auxDialPausedForFailure = false;
+        _lastAuxDialError = null;
+        _failMatchingAuxWaiters(
+          const IdentityChangedException('连接期间应用已全局锁定清零'),
+          generation: dialGen,
+          identityKey: dialIdentity,
+        );
+      } else {
+        if (!handledAuthRefresh && dialErr != null && isStillCurrent()) {
+          _consecutiveAuxDialFailures++;
+          _auxDialPausedForFailure = true;
+          _lastAuxDialError = dialErr;
+        }
+        if (terminalErr && isStillCurrent() && !_rotationCommitting) {
+          _auxDialPausedForFailure = false;
+          _lastAuxDialError = null;
+          if (dialErr != null) {
+            _failMatchingAuxWaiters(
+              dialErr,
+              generation: dialGen,
+              identityKey: dialIdentity,
+            );
+          }
+        } else if (_dialingAuxCount == 0) {
+          final pendingErr = _lastAuxDialError;
+          _auxDialPausedForFailure = false;
+          _lastAuxDialError = null;
+          if (!_isSessionRefreshing && !_rotationCommitting) {
+            if (pendingErr != null &&
+                _liveAuxCount() == 0 &&
+                isStillCurrent()) {
+              _failMatchingAuxWaiters(
+                pendingErr,
+                generation: dialGen,
+                identityKey: dialIdentity,
+              );
+            } else {
+              _dispatchAuxWaiters();
+            }
+          }
+        } else if (!handledAuthRefresh &&
+            !_isSessionRefreshing &&
+            !_rotationCommitting &&
+            !_auxDialPausedForFailure) {
+          _dispatchAuxWaiters();
+        }
+      }
+    }
+  }
+
+  Future<_ManagedChannel> _acquireAuxChannel(
+    _ChannelLane lane, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) async {
+    _requireManagedChannel();
+    if (_globalZeroizeInFlight != null) {
+      throw const IdentityChangedException('连接期间应用已全局锁定清零');
+    }
+    if (isCancelled?.call() == true) {
+      throw const TransferCancelledException();
+    }
+    if (isPaused?.call() == true) {
+      throw const TransferPausedException();
+    }
+    if (!_isSessionRefreshing &&
+        !_rotationCommitting &&
+        !_isConnectValidating &&
+        _auxWaitQueue.isEmpty &&
+        _canGrantLane(lane)) {
+      final idle = _takeIdleAuxChannel();
+      if (idle != null) {
+        _grantAuxChannel(idle, lane);
+        return idle;
+      }
+    }
+    final completer = Completer<_ManagedChannel>();
+    final waiter = _AuxWaiter(
+      lane: lane,
+      completer: completer,
+      generation: _securityGeneration,
+      globalLockGeneration: _globalLockGeneration,
+      identityKey: _activeIdentityKey,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+    );
+    void onStopped() {
+      if (waiter.completer.isCompleted) return;
+      _auxWaitQueue.remove(waiter);
+      if (isCancelled?.call() == true) {
+        waiter.completer.completeError(const TransferCancelledException());
+      } else if (isPaused?.call() == true) {
+        waiter.completer.completeError(const TransferPausedException());
+      } else {
+        waiter.completer.completeError(const TransferCancelledException());
+      }
+    }
+    _auxWaitQueue.addLast(waiter);
+    final _ManagedChannel acquired;
+    try {
+      registerStopListener?.call(onStopped);
+      if (!waiter.completer.isCompleted) {
+        _dispatchAuxWaiters();
+      }
+      acquired = await completer.future;
+    } finally {
+      unregisterStopListener?.call(onStopped);
+    }
+    if (isCancelled?.call() == true) {
+      _releaseAuxLease(acquired, lane);
+      throw const TransferCancelledException();
+    }
+    if (isPaused?.call() == true) {
+      _releaseAuxLease(acquired, lane);
+      throw const TransferPausedException();
+    }
+    return acquired;
+  }
+
+  Future<void> _retireAuxChannels({required bool forceClose}) async {
+    _stopAuxIdleTimer();
+    if (_auxChannels.isEmpty) return;
+    final oldAux = List<_ManagedChannel>.from(_auxChannels);
+    _auxChannels.clear();
+    // Synchronously mark retired and register every detached channel BEFORE
+    // the first await so concurrent identity switches or locks see all handles.
+    for (final ch in oldAux) {
+      ch.retired = true;
+      if (!ch.closed && !_retiredChannels.contains(ch)) {
+        _retiredChannels.add(ch);
+      }
+    }
+    await Future.wait(
+      oldAux.map((ch) => _retireManaged(ch, forceClose: forceClose)),
+    );
+  }
+
   Future<void> _closeManaged(_ManagedChannel managed) async {
     if (managed.closed) return;
     managed.closed = true;
     managed.retired = true;
     _retiredChannels.remove(managed);
+    _auxChannels.remove(managed);
+    if (!_hasIdleAuxChannel()) {
+      _stopAuxIdleTimer();
+    }
     final drainedCb = managed.onDrained;
     managed.onDrained = null;
     _ffi.closeSession(managed.channel.sessionHandle);
@@ -283,26 +1153,111 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     }
   }
 
-  /// Drops active and retired channels. Force-closes in-flight leases when
-  /// switching identities or locking the app.
+  /// Drops active, auxiliary, and retired channels. Force-closes in-flight
+  /// leases when switching identities or locking the app.
+  /// All owned native sessions are closed synchronously BEFORE the first await
+  /// so overlapping teardowns can neither miss detached handles nor drain newer
+  /// handles created after suspension.
   Future<void> _clearActiveChannel({
     bool clearIdentity = false,
     bool forceCloseLeases = true,
   }) async {
+    _stopAuxIdleTimer();
     final oldManaged = _activeManaged;
     _activeManaged = null;
+    final oldAux = List<_ManagedChannel>.from(_auxChannels);
+    _auxChannels.clear();
     if (clearIdentity) {
+      _activeConnectToken = null;
       _sessionToken = null;
       _currentPrincipal = null;
       _activeIdentityKey = '';
+      _activeSessionKeyBundle = null;
+      _refreshAttemptsOnEpisode = 0;
+      _lastRefreshSessionSeq = -1;
       _rotatedIdentityAliases.clear();
       _loopbackProxy.setActiveIdentityKey('');
     }
-    await _retireManaged(oldManaged, forceClose: forceCloseLeases);
-    if (forceCloseLeases && _retiredChannels.isNotEmpty) {
-      final toClose = List<_ManagedChannel>.from(_retiredChannels);
+    if (forceCloseLeases || clearIdentity) {
+      _inflightSessionRefresh = null;
+      _failAllAuxWaiters(const IdentityChangedException('连接已断开或身份已切换'));
+    } else {
+      final holder = _inflightSessionRefresh;
+      if (holder != null && holder.refreshEpoch != _epoch) {
+        _inflightSessionRefresh = null;
+      }
+    }
+
+    final provisionalSnapshot = (forceCloseLeases || clearIdentity)
+        ? List<({int sessionHandle, Future<void> Function()? bridgeCloser})>.from(
+            _provisionalChannels,
+          )
+        : const <({int sessionHandle, Future<void> Function()? bridgeCloser})>[];
+    if (forceCloseLeases || clearIdentity) {
+      _provisionalChannels.clear();
+      for (final item in provisionalSnapshot) {
+        _ffi.closeSession(item.sessionHandle);
+      }
+    }
+
+    final closersToAwait = <Future<void> Function()>[];
+    final drainedCallbacks = <Future<void> Function()>[];
+    if (forceCloseLeases) {
+      final managedToClose = <_ManagedChannel>{
+        ?oldManaged,
+        ...oldAux,
+        ..._retiredChannels,
+      };
       _retiredChannels.clear();
-      await Future.wait(toClose.map(_closeManaged));
+      for (final ch in managedToClose) {
+        ch.retired = true;
+        if (ch.closed) continue;
+        ch.closed = true;
+        final drainedCb = ch.onDrained;
+        ch.onDrained = null;
+        if (drainedCb != null) {
+          drainedCallbacks.add(drainedCb);
+        }
+        _ffi.closeSession(ch.channel.sessionHandle);
+        if (ch.bridgeCloser != null) {
+          closersToAwait.add(ch.bridgeCloser!);
+        }
+      }
+    } else {
+      final owned = <_ManagedChannel>{
+        ?oldManaged,
+        ...oldAux,
+      };
+      for (final ch in owned) {
+        ch.retired = true;
+        if (ch.closed) continue;
+        if (ch.leases <= 0) {
+          ch.closed = true;
+          _retiredChannels.remove(ch);
+          final drainedCb = ch.onDrained;
+          ch.onDrained = null;
+          if (drainedCb != null) {
+            drainedCallbacks.add(drainedCb);
+          }
+          _ffi.closeSession(ch.channel.sessionHandle);
+          if (ch.bridgeCloser != null) {
+            closersToAwait.add(ch.bridgeCloser!);
+          }
+        } else if (!_retiredChannels.contains(ch)) {
+          _retiredChannels.add(ch);
+        }
+      }
+    }
+    for (final item in provisionalSnapshot) {
+      if (item.bridgeCloser != null) {
+        closersToAwait.add(item.bridgeCloser!);
+      }
+    }
+    if (closersToAwait.isNotEmpty) {
+      await Future.wait(closersToAwait.map(_closeBridgeCloser));
+    }
+    for (final drainedCb in drainedCallbacks) {
+      unawaited(drainedCb());
     }
   }
 
@@ -312,7 +1267,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   bool _matchesActiveOrRotatedIdentity(String candidateIdentityKey) {
     if (candidateIdentityKey.isEmpty || _activeIdentityKey.isEmpty) return false;
     var cursor = candidateIdentityKey;
-    for (var hops = 0; hops < 16; hops++) {
+    final visited = <String>{};
+    while (visited.add(cursor)) {
       if (cursor == _activeIdentityKey) return true;
       final next = _rotatedIdentityAliases[cursor];
       if (next == null || next == cursor) return false;
@@ -324,8 +1280,15 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   Future<void> _persistDiscoveredLanEndpoints(
     List<String> advertisedEndpoints, {
     required int expectedGeneration,
+    Object? expectedConnectToken,
   }) async {
-    bool stale() => _disposed || _locked || expectedGeneration != _securityGeneration;
+    bool stale() =>
+        _disposed ||
+        _locked ||
+        expectedGeneration != _securityGeneration ||
+        _isConnectValidating ||
+        (expectedConnectToken != null &&
+            !identical(_activeConnectToken, expectedConnectToken));
     if (stale()) return;
     if (!_syncedProvenanceLoaded) {
       try {
@@ -385,7 +1348,10 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required Duration timeout,
     required int expectedEpoch,
     String? existingSessionToken,
+    int? expectedGlobalLockGen,
   }) async {
+    final startGlobalLockGen = expectedGlobalLockGen ?? _globalLockGeneration;
+    bool isDialGlobalCurrent() => _isGlobalLockCurrent(startGlobalLockGen);
     final isLan = routeKind == PqRouteKind.lanDirect || endpoint.isPrivateLanIp;
     final useBridge = shouldBypassVpn(
       mode: proxyMode,
@@ -420,7 +1386,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         usingBridgeSocket = true;
         bridgeTokenHex = handle.authToken!.trim();
       }
-      if (_disposed || _locked || expectedEpoch != _epoch) {
+      if (_disposed || _locked || expectedEpoch != _epoch || !isDialGlobalCurrent()) {
         await _closeBridgeCloser(bridgeCloser);
         throw const IdentityChangedException('连接期间应用已锁定或身份已切换');
       }
@@ -430,6 +1396,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         expectedServerMldsa65Sha256 ?? _pinnedServerMldsaBySpki[serverSpkiSha256];
 
     PqcConnectOutcome? outcome;
+    ({int sessionHandle, Future<void> Function()? bridgeCloser})?
+        tofuProvisionalEntry;
     try {
       Future<PqcConnectOutcome> callConnect() => useAsyncIsolates
           ? _ffi.connectAndAuthAsync(
@@ -463,6 +1431,12 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
               ),
             );
       outcome = await callConnect();
+      final provisional = (
+        sessionHandle: outcome.channel.sessionHandle,
+        bridgeCloser: bridgeCloser,
+      );
+      tofuProvisionalEntry = provisional;
+      _provisionalChannels.add(provisional);
 
       // Verify returned authenticated key_id matches signing bundle strictly.
       if (outcome.keyId.toLowerCase() != keys.keyId.toLowerCase()) {
@@ -481,7 +1455,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           message: 'Server ML-DSA-65 pin changed after initial trust',
         );
       }
-      if (_disposed || _locked || expectedEpoch != _epoch) {
+      if (_disposed || _locked || expectedEpoch != _epoch || !isDialGlobalCurrent()) {
         throw const IdentityChangedException('连接期间应用已锁定或身份已切换');
       }
       if (outcome.channel.serverMldsa65Tofu ||
@@ -491,7 +1465,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         if (saver != null) {
           await saver(serverSpkiSha256, outcome.channel.serverMldsa65Sha256);
         }
-        if (_disposed || _locked || expectedEpoch != _epoch) {
+        if (_disposed || _locked || expectedEpoch != _epoch || !isDialGlobalCurrent()) {
           throw const IdentityChangedException('连接期间应用已锁定或身份已切换');
         }
         _persistedScopedSpkis.add(serverSpkiSha256);
@@ -499,16 +1473,41 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
             outcome.channel.serverMldsa65Sha256;
         _lastServerMldsa65Sha256 = outcome.channel.serverMldsa65Sha256;
       }
+      if (!_provisionalChannels.remove(provisional)) {
+        throw const IdentityChangedException('连接期间应用已锁定或身份已切换');
+      }
+      tofuProvisionalEntry = null;
       final finalOutcome = outcome;
       outcome = null; // Ownership transferred.
       return (outcome: finalOutcome, bridgeCloser: bridgeCloser);
     } on Object catch (err) {
-      if (outcome != null) {
-        _ffi.closeSession(outcome.channel.sessionHandle);
+      final held = tofuProvisionalEntry;
+      tofuProvisionalEntry = null;
+      if (held != null) {
+        if (_provisionalChannels.remove(held)) {
+          _ffi.closeSession(held.sessionHandle);
+          await _closeBridgeCloser(held.bridgeCloser);
+        }
+      } else {
+        if (outcome != null) {
+          _ffi.closeSession(outcome.channel.sessionHandle);
+        }
+        await _closeBridgeCloser(bridgeCloser);
       }
-      await _closeBridgeCloser(bridgeCloser);
       if (_isVerificationFailure(err)) {
-        _blacklistedEndpoints.add(endpoint.toAddressString().toLowerCase());
+        final isTransientAuthHttp = err is PqcCoreException &&
+            err.errorCode == 'AUTH_REJECTED' &&
+            (err.httpStatus == HttpStatus.tooManyRequests ||
+                err.httpStatus == HttpStatus.serviceUnavailable ||
+                err.httpStatus == HttpStatus.badGateway ||
+                err.httpStatus == HttpStatus.gatewayTimeout);
+        final isReusableTokenExpired = existingSessionToken != null &&
+            err is PqcCoreException &&
+            err.errorCode == 'AUTH_REJECTED' &&
+            err.httpStatus == HttpStatus.unauthorized;
+        if (!isReusableTokenExpired && !isTransientAuthHttp) {
+          _blacklistedEndpoints.add(endpoint.toAddressString().toLowerCase());
+        }
       }
       rethrow;
     }
@@ -520,7 +1519,15 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required int epoch,
     required String identityKey,
     bool isProbingLan = false,
+    DevicePqcKeyBundle? sessionKeys,
+    int? expectedGlobalLockGen,
   }) async {
+    if (expectedGlobalLockGen != null &&
+        !_isGlobalLockCurrent(expectedGlobalLockGen)) {
+      _ffi.closeSession(outcome.channel.sessionHandle);
+      await _closeBridgeCloser(bridgeCloser);
+      throw const IdentityChangedException('连接期间应用已全局锁定清零');
+    }
     final oldManaged = _activeManaged;
     final sameIdentity =
         oldManaged != null && oldManaged.identityKey == identityKey;
@@ -541,15 +1548,43 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       );
     }
 
+    _sessionSeq++;
     _activeManaged = _ManagedChannel(
       channel: outcome.channel,
       identityKey: identityKey,
       bridgeCloser: bridgeCloser,
+      isPrimary: true,
+      sessionSeq: _sessionSeq,
     );
     _currentPrincipal = nextPrincipal;
     _sessionToken = outcome.sessionToken;
     _activeIdentityKey = identityKey;
+    if (sessionKeys != null &&
+        _composeIdentityKey(outcome.channel.verifiedSpkiSha256, sessionKeys.keyId) ==
+            identityKey) {
+      _activeSessionKeyBundle = sessionKeys;
+    }
+    _consecutiveAuxDialFailures = 0;
+    _auxDialPausedForFailure = false;
+    _lastAuxDialError = null;
+    if (!sameIdentity) {
+      _refreshAttemptsOnEpisode = 0;
+      _lastRefreshSessionSeq = -1;
+    }
+    final refreshHolder = _inflightSessionRefresh;
+    if (refreshHolder != null &&
+        (refreshHolder.refreshEpoch != epoch ||
+            refreshHolder.identityKey != identityKey ||
+            refreshHolder.generation != _securityGeneration)) {
+      _inflightSessionRefresh = null;
+    }
     _loopbackProxy.setActiveIdentityKey(identityKey);
+    // Clear connect-validation guard BEFORE publishing connected state so
+    // concurrent closing 401s during async old-channel retirement refresh
+    // normally and queued waiters dispatch immediately.
+    if (_validatingConnectEpoch == epoch) {
+      _validatingConnectEpoch = -1;
+    }
 
     _emitConnectedSnapshot(
       channel: outcome.channel,
@@ -560,14 +1595,337 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
 
     if (oldManaged != null &&
         oldManaged.channel.sessionHandle != outcome.channel.sessionHandle) {
-      // Same-identity WAN_FRP <-> LAN_DIRECT hot-swap drains in-flight leases gracefully.
-      // Cross-identity replacement force-closes every prior handle immediately.
+      oldManaged.retired = true;
+      if (!oldManaged.closed && !_retiredChannels.contains(oldManaged)) {
+        _retiredChannels.add(oldManaged);
+      }
+      // Same-identity hot-swaps and session refreshes drain in-flight leases
+      // gracefully; cross-identity replacements force-close immediately.
+      await _retireAuxChannels(forceClose: !sameIdentity);
       await _retireManaged(oldManaged, forceClose: !sameIdentity);
       if (!sameIdentity && _retiredChannels.isNotEmpty) {
         final toClose = List<_ManagedChannel>.from(_retiredChannels);
         _retiredChannels.clear();
         await Future.wait(toClose.map(_closeManaged));
       }
+    } else if (_auxChannels.isNotEmpty) {
+      await _retireAuxChannels(forceClose: !sameIdentity);
+    }
+    _dispatchAuxWaiters();
+  }
+
+  /// Applies the shared auxiliary episode admission budget before starting a
+  /// new session refresh. Joining an already active matching refresh does not
+  /// consume the budget. Returns `null` when the episode budget is exhausted.
+  Future<({_RefreshOutcome outcome, int refreshEpoch, int sessionSeq})?>
+      _refreshOrJoinForAux401({
+    required int callGen,
+    required String callIdentity,
+    required String? callToken,
+    required int callSessionSeq,
+  }) async {
+    if (_disposed ||
+        _locked ||
+        !_snapshot.isConnected ||
+        _rotationCommitting ||
+        _isConnectValidating ||
+        callGen != _securityGeneration ||
+        callIdentity != _activeIdentityKey) {
+      return (
+        outcome: _RefreshOutcome.superseded,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    if (callSessionSeq != _sessionSeq) {
+      return (
+        outcome: _RefreshOutcome.superseded,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    final existingRefresh = _inflightSessionRefresh;
+    if (existingRefresh != null &&
+        existingRefresh.generation == callGen &&
+        existingRefresh.identityKey == callIdentity &&
+        existingRefresh.failedToken == callToken &&
+        existingRefresh.refreshEpoch == _epoch &&
+        existingRefresh.sessionSeq == _sessionSeq) {
+      final outcome = await existingRefresh.future;
+      return (
+        outcome: outcome,
+        refreshEpoch: existingRefresh.refreshEpoch,
+        sessionSeq: existingRefresh.sessionSeq,
+      );
+    }
+    if (_sessionToken != null &&
+        callToken != null &&
+        _sessionToken != callToken) {
+      return (
+        outcome: _RefreshOutcome.refreshed,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    if (_lastRefreshSessionSeq == callSessionSeq ||
+        _refreshAttemptsOnEpisode >= 1) {
+      return null;
+    }
+    _lastRefreshSessionSeq = callSessionSeq;
+    _refreshAttemptsOnEpisode++;
+    return _refreshSessionSingleFlightWithMeta(
+      callToken,
+      callGen,
+      callIdentity,
+      callSessionSeq: callSessionSeq,
+    );
+  }
+
+  /// Single-flight session refresh triggered on HTTP 401 token expiry.
+  /// Always performs a fresh challenge/verify handshake without reusing the
+  /// expired token, bound strictly to `(generation, identityKey, failedToken, epoch, sessionSeq)`.
+  Future<_RefreshOutcome> _refreshSessionSingleFlight(
+    String? failedToken,
+    int callGen,
+    String callIdentity, {
+    int? callSessionSeq,
+  }) async {
+    final result = await _refreshSessionSingleFlightWithMeta(
+      failedToken,
+      callGen,
+      callIdentity,
+      callSessionSeq: callSessionSeq ?? _sessionSeq,
+    );
+    return result.outcome;
+  }
+
+  Future<({_RefreshOutcome outcome, int refreshEpoch, int sessionSeq})>
+      _refreshSessionSingleFlightWithMeta(
+    String? failedToken,
+    int callGen,
+    String callIdentity, {
+    required int callSessionSeq,
+  }) async {
+    if (_disposed ||
+        _locked ||
+        !_snapshot.isConnected ||
+        _rotationCommitting ||
+        _isConnectValidating ||
+        callGen != _securityGeneration ||
+        callIdentity != _activeIdentityKey) {
+      return (
+        outcome: _RefreshOutcome.superseded,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    if (callSessionSeq != _sessionSeq) {
+      return (
+        outcome: _RefreshOutcome.superseded,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    final existing = _inflightSessionRefresh;
+    if (existing != null &&
+        existing.generation == callGen &&
+        existing.identityKey == callIdentity &&
+        existing.failedToken == failedToken &&
+        existing.refreshEpoch == _epoch &&
+        existing.sessionSeq == _sessionSeq) {
+      final outcome = await existing.future;
+      return (
+        outcome: outcome,
+        refreshEpoch: existing.refreshEpoch,
+        sessionSeq: existing.sessionSeq,
+      );
+    }
+    if (_sessionToken != null &&
+        failedToken != null &&
+        _sessionToken != failedToken) {
+      return (
+        outcome: _RefreshOutcome.refreshed,
+        refreshEpoch: _epoch,
+        sessionSeq: _sessionSeq,
+      );
+    }
+    if (_lastServerSpkiSha256.isEmpty) {
+      return (
+        outcome: _RefreshOutcome.authFailed,
+        refreshEpoch: _epoch,
+        sessionSeq: callSessionSeq,
+      );
+    }
+    final refreshEpoch = ++_epoch;
+    final refreshSessionSeq = _sessionSeq;
+    final completer = Completer<_RefreshOutcome>();
+    final holder = _InflightRefresh(
+      generation: callGen,
+      identityKey: callIdentity,
+      failedToken: failedToken,
+      refreshEpoch: refreshEpoch,
+      sessionSeq: refreshSessionSeq,
+      future: completer.future,
+    );
+    _inflightSessionRefresh = holder;
+    unawaited(
+      _performSessionRefresh(
+        failedToken: failedToken,
+        callGen: callGen,
+        expectedIdentity: callIdentity,
+        refreshEpoch: refreshEpoch,
+        callSessionSeq: refreshSessionSeq,
+      )
+          .then(
+            completer.complete,
+            onError: (Object _) => completer.complete(_RefreshOutcome.transientFailed),
+          )
+          .whenComplete(() {
+        if (identical(_inflightSessionRefresh, holder)) {
+          _inflightSessionRefresh = null;
+          if (!_reconcileUnusablePrimaryIfIdle() &&
+              !_disposed &&
+              !_locked &&
+              _snapshot.isConnected &&
+              _dialingAuxCount == 0) {
+            _auxDialPausedForFailure = false;
+            _lastAuxDialError = null;
+            _dispatchAuxWaiters();
+          }
+        }
+      }),
+    );
+    final outcome = await completer.future;
+    return (
+      outcome: outcome,
+      refreshEpoch: refreshEpoch,
+      sessionSeq: refreshSessionSeq,
+    );
+  }
+
+  Future<_RefreshOutcome> _performSessionRefresh({
+    required String? failedToken,
+    required int callGen,
+    required String expectedIdentity,
+    required int refreshEpoch,
+    required int callSessionSeq,
+  }) async {
+    final startGlobalLockGen = _globalLockGeneration;
+    bool isRefreshOwner() =>
+        !_disposed &&
+        !_locked &&
+        _snapshot.isConnected &&
+        !_rotationCommitting &&
+        !_isConnectValidating &&
+        _epoch == refreshEpoch &&
+        _securityGeneration == callGen &&
+        _activeIdentityKey == expectedIdentity &&
+        _sessionSeq == callSessionSeq &&
+        _isGlobalLockCurrent(startGlobalLockGen);
+
+    if (!isRefreshOwner()) {
+      return _RefreshOutcome.superseded;
+    }
+    if (_sessionToken != null &&
+        failedToken != null &&
+        _sessionToken != failedToken) {
+      return _RefreshOutcome.refreshed;
+    }
+    final primaryChannel = _activeManaged?.channel;
+    final endpointRaw =
+        primaryChannel?.endpoint ?? _snapshot.activeEndpoint ?? _lastWanEndpoint;
+    if (endpointRaw == null || endpointRaw.isEmpty) {
+      return _RefreshOutcome.transientFailed;
+    }
+    final routeKind = primaryChannel?.routeKind ??
+        (_snapshot.state == GatewayConnectionState.lanDirect
+            ? PqRouteKind.lanDirect
+            : PqRouteKind.wanFrp);
+    final spki = primaryChannel?.verifiedSpkiSha256 ?? _lastServerSpkiSha256;
+    final mldsaPin =
+        primaryChannel?.serverMldsa65Sha256 ?? _lastServerMldsa65Sha256;
+    final keys = await _resolveSessionKeyBundle(
+      serverSpkiSha256: spki,
+      expectedIdentity: expectedIdentity,
+    );
+    if (!isRefreshOwner()) {
+      return _RefreshOutcome.superseded;
+    }
+    if (keys == null || _composeIdentityKey(spki, keys.keyId) != expectedIdentity) {
+      return _RefreshOutcome.superseded;
+    }
+    try {
+      final dialed = await _dialVerifiedEndpoint(
+        endpoint: EndpointAddress.parse(endpointRaw),
+        routeKind: routeKind,
+        serverSpkiSha256: spki,
+        expectedServerMldsa65Sha256: mldsaPin,
+        keys: keys,
+        proxyMode: _lastProxyMode,
+        timeout: routeKind == PqRouteKind.lanDirect
+            ? lanProbeTimeout
+            : wanConnectTimeout,
+        expectedEpoch: refreshEpoch,
+        expectedGlobalLockGen: startGlobalLockGen,
+      );
+      if (!isRefreshOwner()) {
+        _ffi.closeSession(dialed.outcome.channel.sessionHandle);
+        await _closeBridgeCloser(dialed.bridgeCloser);
+        return _RefreshOutcome.superseded;
+      }
+      if (failedToken != null && dialed.outcome.sessionToken == failedToken) {
+        _ffi.closeSession(dialed.outcome.channel.sessionHandle);
+        await _closeBridgeCloser(dialed.bridgeCloser);
+        if (!isRefreshOwner()) {
+          return _RefreshOutcome.superseded;
+        }
+        return _RefreshOutcome.authFailed;
+      }
+      await _installChannel(
+        outcome: dialed.outcome,
+        bridgeCloser: dialed.bridgeCloser,
+        epoch: refreshEpoch,
+        identityKey: expectedIdentity,
+        sessionKeys: keys,
+        expectedGlobalLockGen: startGlobalLockGen,
+      );
+      return _RefreshOutcome.refreshed;
+    } on IdentityChangedException {
+      return _RefreshOutcome.superseded;
+    } on PqcCoreException catch (err) {
+      if (!isRefreshOwner()) {
+        return _RefreshOutcome.superseded;
+      }
+      final isChallengeRejection = err.message
+          .toLowerCase()
+          .startsWith('challenge endpoint returned http ');
+      if (!isChallengeRejection &&
+          (err.httpStatus == HttpStatus.unauthorized ||
+              err.httpStatus == HttpStatus.forbidden)) {
+        // Confirmed verify-stage revocation: invalidate security generation and
+        // clear reconnect anchors so concurrent transfers cannot auto-retry.
+        _securityGeneration++;
+        final revokedEpoch = ++_epoch;
+        _lastServerSpkiSha256 = '';
+        _lastServerMldsa65Sha256 = null;
+        _failMatchingAuxWaiters(
+          err,
+          generation: callGen,
+          identityKey: expectedIdentity,
+        );
+        await _clearActiveChannel(clearIdentity: true, forceCloseLeases: true);
+        if (!_disposed && !_locked && _epoch == revokedEpoch) {
+          _emitDisconnected(revokedEpoch, '设备会话已被拒绝或密钥已吊销');
+        }
+        return _RefreshOutcome.authFailed;
+      }
+      return isRefreshOwner()
+          ? _RefreshOutcome.transientFailed
+          : _RefreshOutcome.superseded;
+    } on Object {
+      return isRefreshOwner()
+          ? _RefreshOutcome.transientFailed
+          : _RefreshOutcome.superseded;
     }
   }
 
@@ -614,23 +1972,127 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     String? expectedServerMldsa65Sha256,
     required NetworkProxyMode proxyMode,
     DevicePqcKeyBundle? overrideKeys,
+    int? expectedGeneration,
+    String? expectedIdentityKey,
   }) async {
-    if (_disposed) return _snapshot;
+    final startLockSeq = _lockRequestSeq;
+    while (_teardownInFlight != null || _globalZeroizeInFlight != null) {
+      if (_disposed) return _snapshot;
+      final pending = _teardownInFlight ?? _globalZeroizeInFlight;
+      if (pending != null) {
+        await pending.catchError((Object _) {});
+      }
+      if (_disposed || _lockRequestSeq != startLockSeq) return _snapshot;
+    }
+    if (_disposed || _lockRequestSeq != startLockSeq) return _snapshot;
+    final startGlobalLockGen = _globalLockGeneration;
+    int? startedEpoch;
+    GatewayRouteSnapshot resultSnapshot = _snapshot;
+    try {
+      resultSnapshot = await _connectInternalBody(
+        wanEndpoint: wanEndpoint,
+        lanEndpoints: lanEndpoints,
+        serverSpkiSha256: serverSpkiSha256,
+        expectedServerMldsa65Sha256: expectedServerMldsa65Sha256,
+        proxyMode: proxyMode,
+        overrideKeys: overrideKeys,
+        expectedGeneration: expectedGeneration,
+        expectedIdentityKey: expectedIdentityKey,
+        startGlobalLockGen: startGlobalLockGen,
+        onEpochStarted: (e) {
+          startedEpoch = e;
+          _validatingConnectEpoch = e;
+        },
+      );
+    } finally {
+      if (startedEpoch != null && _validatingConnectEpoch == startedEpoch) {
+        _validatingConnectEpoch = -1;
+      }
+      if (!_isConnectValidating && !_disposed && !_locked) {
+        if (_reconcileUnusablePrimaryIfIdle()) {
+          resultSnapshot = _snapshot;
+        } else if (_snapshot.isConnected) {
+          _dispatchAuxWaiters();
+        }
+      }
+    }
+    return resultSnapshot;
+  }
+
+  bool _reconcileUnusablePrimaryIfIdle() {
+    if (_isConnectValidating || _disposed || _locked) return false;
+    final livePrimary = _activeManaged;
+    final primaryUnusable = livePrimary == null ||
+        ((livePrimary.retired || livePrimary.closed) &&
+            !livePrimary.authRefreshing &&
+            !_isSessionRefreshing &&
+            !_rotationCommitting);
+    if (!primaryUnusable ||
+        (!_snapshot.isConnected &&
+            _snapshot.state != GatewayConnectionState.connecting)) {
+      return false;
+    }
+    if (livePrimary != null) {
+      _activeManaged = null;
+      if (!livePrimary.closed && !_retiredChannels.contains(livePrimary)) {
+        _retiredChannels.add(livePrimary);
+      }
+      unawaited(_retireManaged(livePrimary, forceClose: false));
+    }
+    _emitDisconnected(_epoch, '连接已失效，请重新连接');
+    unawaited(_retireAuxChannels(forceClose: false));
+    _failAllAuxWaiters(const ConnectionFailedException('连接已失效，请重新连接'));
+    return true;
+  }
+
+  Future<GatewayRouteSnapshot> _connectInternalBody({
+    String? wanEndpoint,
+    List<String> lanEndpoints = const <String>[],
+    required String serverSpkiSha256,
+    String? expectedServerMldsa65Sha256,
+    required NetworkProxyMode proxyMode,
+    DevicePqcKeyBundle? overrideKeys,
+    int? expectedGeneration,
+    String? expectedIdentityKey,
+    required int startGlobalLockGen,
+    required void Function(int epoch) onEpochStarted,
+  }) async {
+    if (_disposed || !_isGlobalLockCurrent(startGlobalLockGen)) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
+      return _snapshot;
+    }
+    if (expectedGeneration != null &&
+        (_locked || _securityGeneration != expectedGeneration)) {
+      return _snapshot;
+    }
+    if (expectedIdentityKey != null &&
+        expectedIdentityKey.isNotEmpty &&
+        _activeIdentityKey != expectedIdentityKey) {
+      return _snapshot;
+    }
     final normalizedSpki = serverSpkiSha256.trim().toLowerCase();
     if (!_hex64Pattern.hasMatch(normalizedSpki)) {
-      _emitDisconnected(++_epoch, 'SERVER_SPKI_SHA256 格式非法（必须为 64 位小写 hex）');
-      throw const PqcCoreException(
+      const spkiErr = PqcCoreException(
         errorCode: 'SPKI_MISMATCH',
         message: 'SERVER_SPKI_SHA256 格式非法（必须为 64 位小写 hex）',
       );
+      _emitDisconnected(++_epoch, spkiErr.message);
+      unawaited(_retireAuxChannels(forceClose: false));
+      _failAllAuxWaiters(spkiErr);
+      throw spkiErr;
     }
 
     // Revoke prior identity IMMEDIATELY when server SPKI is known to differ.
     _locked = false;
     final myEpoch = ++_epoch;
+    _activeConnectToken = null;
+    onEpochStarted(myEpoch);
     if (_lastServerSpkiSha256.isNotEmpty &&
         _lastServerSpkiSha256 != normalizedSpki) {
       _securityGeneration++;
+      _trustConfigSeq++;
       _syncedProvenanceLoaded = false;
       _hasReconciledWanDiscovery = false;
       _lastSyncedLanEndpointsLower = <String>{};
@@ -645,32 +2107,42 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       }
       _securityGeneration++;
       await _clearActiveChannel(clearIdentity: true, forceCloseLeases: true);
-      _emit(
-        GatewayRouteSnapshot(
-          state: GatewayConnectionState.disconnected,
-          epoch: myEpoch,
-          lastError: err.toString(),
-        ),
-      );
+      if (!_disposed && !_locked && myEpoch == _epoch) {
+        _emit(
+          GatewayRouteSnapshot(
+            state: GatewayConnectionState.disconnected,
+            epoch: myEpoch,
+            lastError: err.toString(),
+          ),
+        );
+      }
       rethrow;
     }
-    if (_disposed || _locked || myEpoch != _epoch) {
+    if (_disposed || _locked || myEpoch != _epoch || !_isGlobalLockCurrent(startGlobalLockGen)) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
       return _snapshot;
     }
     if (keys == null) {
       _securityGeneration++;
       await _clearActiveChannel(clearIdentity: true, forceCloseLeases: true);
-      _emit(
-        GatewayRouteSnapshot(
-          state: GatewayConnectionState.disconnected,
-          epoch: myEpoch,
-          lastError: '尚未配置本机双抗量子密钥',
-        ),
-      );
+      if (!_disposed && !_locked && myEpoch == _epoch) {
+        _emit(
+          GatewayRouteSnapshot(
+            state: GatewayConnectionState.disconnected,
+            epoch: myEpoch,
+            lastError: '尚未配置本机双抗量子密钥',
+          ),
+        );
+      }
       throw const ConnectionFailedException('尚未配置本机双抗量子密钥');
     }
 
     final identityKey = _composeIdentityKey(normalizedSpki, keys.keyId);
+    if (_supersededIdentityKeys.contains(identityKey)) {
+      throw const IdentityChangedException('该设备密钥已被轮换取代，请使用新密钥重新连接');
+    }
     final identityChanged =
         _activeIdentityKey.isNotEmpty && _activeIdentityKey != identityKey;
     if (identityChanged) {
@@ -695,14 +2167,32 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         ),
       );
     }
+    if (_disposed || _locked || myEpoch != _epoch || !_isGlobalLockCurrent(startGlobalLockGen)) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
+      return _snapshot;
+    }
+    // Mint connectToken AFTER identity-clearing calls so identity switches do
+    // not erase their own discovery ownership token.
+    final connectToken = Object();
+    _activeConnectToken = connectToken;
+    final connectGen = _securityGeneration;
 
     // Load persisted TOFU pin and validate explicit override BEFORE mutating
     // cached reconnect parameters so a conflict can never weaken network recovery.
     final String? persistedPin;
     String? resolvedMldsaPin;
+    _pinValidatingEpoch = myEpoch;
     try {
       persistedPin = await _loadPersistedServerMldsaPin?.call(normalizedSpki);
-      if (_disposed || _locked || myEpoch != _epoch) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
+      if (_disposed ||
+          _locked ||
+          myEpoch != _epoch ||
+          connectGen != _securityGeneration) {
         return _snapshot;
       }
       if (persistedPin != null) {
@@ -720,7 +2210,13 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         // Fail-closed: evaluate legacy unscoped global pin strictly
         // against THIS request's immutable `expectedServerMldsa65Sha256`.
         final legacyGlobal = await _loadLegacyGlobalMldsaPin?.call();
-        if (_disposed || _locked || myEpoch != _epoch) {
+        if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+          throw const IdentityChangedException('连接期间应用已全局锁定清零');
+        }
+        if (_disposed ||
+            _locked ||
+            myEpoch != _epoch ||
+            connectGen != _securityGeneration) {
           return _snapshot;
         }
         if (legacyGlobal != null) {
@@ -753,10 +2249,14 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         resolvedMldsaPin = _pinnedServerMldsaBySpki[normalizedSpki];
       }
     } on Object catch (err) {
-      // Disable automatic reconnect until a valid non-conflicting config arrives.
-      _lastServerSpkiSha256 = '';
-      _lastServerMldsa65Sha256 = null;
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
       if (!_disposed && !_locked && myEpoch == _epoch) {
+        // Disable automatic reconnect until a valid non-conflicting config arrives.
+        _trustConfigSeq++;
+        _lastServerSpkiSha256 = '';
+        _lastServerMldsa65Sha256 = null;
         _emit(
           GatewayRouteSnapshot(
             state: GatewayConnectionState.disconnected,
@@ -764,8 +2264,27 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
             lastError: err.toString(),
           ),
         );
+        unawaited(_retireAuxChannels(forceClose: false));
+        _failAllAuxWaiters(
+          err is Exception ? err : ConnectionFailedException(err.toString()),
+        );
       }
       rethrow;
+    } finally {
+      if (_pinValidatingEpoch == myEpoch) {
+        _pinValidatingEpoch = -1;
+      }
+    }
+    if (_disposed ||
+        _locked ||
+        myEpoch != _epoch ||
+        connectGen != _securityGeneration ||
+        _supersededIdentityKeys.contains(identityKey) ||
+        !_isGlobalLockCurrent(startGlobalLockGen)) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
+      return _snapshot;
     }
     _lastWanEndpoint = (wanEndpoint != null && wanEndpoint.trim().isNotEmpty)
         ? wanEndpoint.trim()
@@ -796,8 +2315,18 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           proxyMode: proxyMode,
           timeout: lanProbeTimeout,
           expectedEpoch: myEpoch,
+          expectedGlobalLockGen: startGlobalLockGen,
         );
-        if (_disposed || _locked || myEpoch != _epoch) {
+        if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+          _ffi.closeSession(dialed.outcome.channel.sessionHandle);
+          await _closeBridgeCloser(dialed.bridgeCloser);
+          throw const IdentityChangedException('连接期间应用已全局锁定清零');
+        }
+        if (_disposed ||
+            _locked ||
+            myEpoch != _epoch ||
+            connectGen != _securityGeneration ||
+            _supersededIdentityKeys.contains(identityKey)) {
           _ffi.closeSession(dialed.outcome.channel.sessionHandle);
           await _closeBridgeCloser(dialed.bridgeCloser);
           return _snapshot;
@@ -807,9 +2336,23 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           bridgeCloser: dialed.bridgeCloser,
           epoch: myEpoch,
           identityKey: identityKey,
+          sessionKeys: keys,
+          expectedGlobalLockGen: startGlobalLockGen,
         );
-        unawaited(_discoverAndMaybeUpgradeLan(myEpoch: myEpoch, keys: keys));
+        if (_validatingConnectEpoch == myEpoch) {
+          _validatingConnectEpoch = -1;
+        }
+        unawaited(
+          _discoverAndMaybeUpgradeLan(
+            myEpoch: myEpoch,
+            keys: keys,
+            connectToken: connectToken,
+            expectedGlobalLockGen: startGlobalLockGen,
+          ),
+        );
         return _snapshot;
+      } on IdentityChangedException {
+        rethrow;
       } on PqcCoreException catch (err) {
         if (_disposed || _locked || myEpoch != _epoch) return _snapshot;
         // Preserve explicit auth rejections so LAN-only invalid
@@ -830,6 +2373,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           _activeManaged!.channel.routeKind == PqRouteKind.wanFrp;
       if (_activeManaged == null || _activeManaged!.retired || activeIsWan) {
         await _clearActiveChannel(clearIdentity: false, forceCloseLeases: true);
+        if (_disposed || _locked || myEpoch != _epoch) return _snapshot;
         final errMsg = lastLanAuthError != null
             ? '局域网鉴权失败（${lastLanAuthError.httpStatus ?? lastLanAuthError.errorCode}）：${lastLanAuthError.message}'
             : '局域网不可达且未配置外网引导地址';
@@ -850,6 +2394,10 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
             lastError: err.toString(),
           ),
         );
+        unawaited(_retireAuxChannels(forceClose: false));
+        _failAllAuxWaiters(
+          err is Exception ? err : ConnectionFailedException(err.toString()),
+        );
       }
       rethrow;
     }
@@ -863,8 +2411,18 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         proxyMode: proxyMode,
         timeout: wanConnectTimeout,
         expectedEpoch: myEpoch,
+        expectedGlobalLockGen: startGlobalLockGen,
       );
-      if (_disposed || _locked || myEpoch != _epoch) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        _ffi.closeSession(dialed.outcome.channel.sessionHandle);
+        await _closeBridgeCloser(dialed.bridgeCloser);
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
+      if (_disposed ||
+          _locked ||
+          myEpoch != _epoch ||
+          connectGen != _securityGeneration ||
+          _supersededIdentityKeys.contains(identityKey)) {
         _ffi.closeSession(dialed.outcome.channel.sessionHandle);
         await _closeBridgeCloser(dialed.bridgeCloser);
         return _snapshot;
@@ -875,13 +2433,27 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         epoch: myEpoch,
         identityKey: identityKey,
         isProbingLan: true,
+        sessionKeys: keys,
+        expectedGlobalLockGen: startGlobalLockGen,
       );
-      await _discoverAndMaybeUpgradeLan(myEpoch: myEpoch, keys: keys);
+      if (_validatingConnectEpoch == myEpoch) {
+        _validatingConnectEpoch = -1;
+      }
+      await _discoverAndMaybeUpgradeLan(
+        myEpoch: myEpoch,
+        keys: keys,
+        connectToken: connectToken,
+        expectedGlobalLockGen: startGlobalLockGen,
+      );
       return _snapshot;
     } on Object catch (err) {
+      if (!_isGlobalLockCurrent(startGlobalLockGen)) {
+        throw const IdentityChangedException('连接期间应用已全局锁定清零');
+      }
       if (_disposed || _locked || myEpoch != _epoch) return _snapshot;
       if (_activeManaged == null || _activeManaged!.retired) {
         await _clearActiveChannel(clearIdentity: false, forceCloseLeases: true);
+        if (_disposed || _locked || myEpoch != _epoch) return _snapshot;
         _emitDisconnected(myEpoch, err.toString());
       }
       rethrow;
@@ -891,22 +2463,55 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   Future<void> _discoverAndMaybeUpgradeLan({
     required int myEpoch,
     required DevicePqcKeyBundle keys,
+    required Object connectToken,
+    int? expectedGlobalLockGen,
   }) async {
-    if (_activeManaged == null || _disposed || _locked || myEpoch != _epoch) {
+    final startGlobalLockGen = expectedGlobalLockGen ?? _globalLockGeneration;
+    if (_activeManaged == null ||
+        _disposed ||
+        _locked ||
+        !_isGlobalLockCurrent(startGlobalLockGen) ||
+        myEpoch != _epoch ||
+        !identical(_activeConnectToken, connectToken) ||
+        _isConnectValidating ||
+        _rotationCommitting) {
       return;
     }
+    final startGen = _securityGeneration;
+    final startIdentity = _activeIdentityKey;
     final isWanRoute = _activeManaged?.channel.routeKind == PqRouteKind.wanFrp;
+    bool isDiscoveryOwner() =>
+        !_disposed &&
+        !_locked &&
+        _snapshot.isConnected &&
+        _isGlobalLockCurrent(startGlobalLockGen) &&
+        identical(_activeConnectToken, connectToken) &&
+        !_isConnectValidating &&
+        !_rotationCommitting &&
+        _securityGeneration == startGen &&
+        _activeIdentityKey == startIdentity;
     final SystemEndpointsInfo info;
     try {
-      info = await fetchSystemEndpoints(persistLanCache: isWanRoute);
+      info = await _fetchSystemEndpointsInternal(
+        persistLanCache: isWanRoute,
+        expectedConnectToken: connectToken,
+      );
     } on Object {
-      if (!_disposed && !_locked && myEpoch == _epoch) _emitCurrentState();
+      if (isDiscoveryOwner()) {
+        _emitCurrentState();
+      }
       return;
     }
+    if (!isDiscoveryOwner()) {
+      return;
+    }
+    // Use the live epoch after discovery so a same-identity 401 refresh during
+    // discovery does not cause LAN upgrade candidates to be skipped.
+    final probeEpoch = _epoch;
     final fsChanged = _fsStrongSnapshot != info.fsStrongSnapshot;
     _fsStrongSnapshot = info.fsStrongSnapshot;
     if (!isWanRoute) {
-      if (fsChanged && !_disposed && !_locked && myEpoch == _epoch) {
+      if (fsChanged && isDiscoveryOwner() && probeEpoch == _epoch) {
         _emitCurrentState();
       }
       return;
@@ -914,10 +2519,12 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
 
     await _probeCandidatesAndMaybeUpgradeLan(
       info.lanEndpoints,
-      myEpoch: myEpoch,
+      myEpoch: probeEpoch,
       keys: keys,
+      connectToken: connectToken,
       fallbackMldsaPin: info.serverMldsa65Sha256,
       strictPrivateIpOnly: true,
+      expectedGlobalLockGen: startGlobalLockGen,
     );
   }
 
@@ -925,11 +2532,22 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     List<String> candidates, {
     required int myEpoch,
     required DevicePqcKeyBundle keys,
+    Object? connectToken,
     String? fallbackMldsaPin,
     bool strictPrivateIpOnly = true,
+    int? expectedGlobalLockGen,
   }) async {
+    final startGlobalLockGen = expectedGlobalLockGen ?? _globalLockGeneration;
+    bool isProbeOwner() =>
+        !_disposed &&
+        !_locked &&
+        myEpoch == _epoch &&
+        !_isConnectValidating &&
+        !_rotationCommitting &&
+        _isGlobalLockCurrent(startGlobalLockGen) &&
+        (connectToken == null || identical(_activeConnectToken, connectToken));
     for (final raw in candidates) {
-      if (_disposed || _locked || myEpoch != _epoch) return;
+      if (!isProbeOwner()) return;
       final keyLower = raw.toLowerCase();
       if (_blacklistedEndpoints.contains(keyLower)) continue;
       final ep = EndpointAddress.tryParse(raw);
@@ -956,8 +2574,9 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           timeout: lanProbeTimeout,
           expectedEpoch: myEpoch,
           existingSessionToken: _sessionToken,
+          expectedGlobalLockGen: startGlobalLockGen,
         );
-        if (_disposed || _locked || myEpoch != _epoch) {
+        if (!isProbeOwner()) {
           _ffi.closeSession(dialed.outcome.channel.sessionHandle);
           await _closeBridgeCloser(dialed.bridgeCloser);
           return;
@@ -968,6 +2587,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           bridgeCloser: dialed.bridgeCloser,
           epoch: nextEpoch,
           identityKey: _activeIdentityKey,
+          sessionKeys: keys,
+          expectedGlobalLockGen: startGlobalLockGen,
         );
         return;
       } on Object {
@@ -975,14 +2596,37 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       }
     }
 
-    if (!_disposed && !_locked && myEpoch == _epoch) _emitCurrentState();
+    if (isProbeOwner()) _emitCurrentState();
   }
 
   @override
   Future<GatewayRouteSnapshot> handleNetworkOrIpChange() async {
-    if (_disposed || _locked || _lastServerSpkiSha256.isEmpty) return _snapshot;
+    if (_disposed ||
+        _locked ||
+        _globalZeroizeInFlight != null ||
+        _lastServerSpkiSha256.isEmpty ||
+        _isConnectValidating ||
+        _rotationCommitting) {
+      return _snapshot;
+    }
+    final startGlobalLockGen = _globalLockGeneration;
+    final startConnectToken = _activeConnectToken;
+    final startEpoch = _epoch;
+    final startGen = _securityGeneration;
+    final startIdentity = _activeIdentityKey;
     final keys = await _keyBundleProvider();
-    if (_disposed || _locked || keys == null) return _snapshot;
+    if (_disposed ||
+        _locked ||
+        !_isGlobalLockCurrent(startGlobalLockGen) ||
+        keys == null ||
+        _isConnectValidating ||
+        _rotationCommitting ||
+        !identical(_activeConnectToken, startConnectToken) ||
+        _epoch != startEpoch ||
+        _securityGeneration != startGen ||
+        _activeIdentityKey != startIdentity) {
+      return _snapshot;
+    }
     if (_snapshot.state == GatewayConnectionState.wanFrp &&
         _activeManaged != null) {
       // Minimal design: probe locally cached LAN endpoints directly on network
@@ -990,9 +2634,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       // before opening pairing QR).
       await _probeCandidatesAndMaybeUpgradeLan(
         _lastLanEndpoints,
-        myEpoch: _epoch,
+        myEpoch: startEpoch,
         keys: keys,
+        connectToken: startConnectToken,
         strictPrivateIpOnly: false,
+        expectedGlobalLockGen: startGlobalLockGen,
       );
       return _snapshot;
     }
@@ -1007,44 +2653,148 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
 
   @override
   Future<PinnedPqChannel?> failoverAndReconnect() async {
+    try {
+      return await _failoverAndReconnectInternal(forceReprobe: false);
+    } on IdentityChangedException {
+      return null;
+    }
+  }
+
+  Future<PinnedPqChannel?> _failoverAndReconnectInternal({
+    required bool forceReprobe,
+  }) async {
     if (_disposed || _locked || _lastServerSpkiSha256.isEmpty) return null;
-    final active = _activeManaged;
-    if (active != null && !active.retired && _snapshot.isConnected) {
-      return active.channel;
+    if (_isConnectValidating) {
+      return _activeManaged?.channel;
+    }
+    if (!forceReprobe) {
+      final active = _activeManaged;
+      if (active != null && !active.retired && _snapshot.isConnected) {
+        return active.channel;
+      }
     }
     final existing = _inflightFailover;
-    if (existing != null) {
-      return existing;
+    if (existing != null &&
+        existing.generation == _securityGeneration &&
+        existing.identityKey == _activeIdentityKey &&
+        existing.epoch == _epoch) {
+      return existing.future;
     }
+    final startGen = _securityGeneration;
+    final startEpoch = _epoch;
+    final expectedIdentity = _activeIdentityKey;
+    final spki = _lastServerSpkiSha256;
     final future = () async {
+      DevicePqcKeyBundle? overrideKeys;
+      if (expectedIdentity.isNotEmpty) {
+        final resolved = await _resolveSessionKeyBundle(
+          serverSpkiSha256: spki,
+          expectedIdentity: expectedIdentity,
+        );
+        if (_disposed ||
+            _locked ||
+            _securityGeneration != startGen ||
+            _activeIdentityKey != expectedIdentity ||
+            _epoch != startEpoch) {
+          return _activeManaged?.channel;
+        }
+        if (resolved == null ||
+            _composeIdentityKey(spki, resolved.keyId) != expectedIdentity) {
+          throw const IdentityChangedException('当前会话缺少可用设备密钥，已中止自动重探');
+        }
+        overrideKeys = resolved;
+      }
       try {
-        final snap = await connect(
+        final snap = await _connectInternal(
           wanEndpoint: _lastWanEndpoint,
           lanEndpoints: _lastLanEndpoints,
-          serverSpkiSha256: _lastServerSpkiSha256,
+          serverSpkiSha256: spki,
           expectedServerMldsa65Sha256: _lastServerMldsa65Sha256,
           proxyMode: _lastProxyMode,
+          overrideKeys: overrideKeys,
+          expectedGeneration: expectedIdentity.isNotEmpty ? startGen : null,
+          expectedIdentityKey:
+              expectedIdentity.isNotEmpty ? expectedIdentity : null,
         );
         return snap.isConnected ? _activeManaged?.channel : null;
       } on Object {
         return null;
       }
     }();
-    _inflightFailover = future;
+    final failoverEntry = (
+      generation: startGen,
+      identityKey: expectedIdentity,
+      epoch: startEpoch,
+      future: future,
+    );
+    _inflightFailover = failoverEntry;
     try {
       return await future;
     } finally {
-      if (identical(_inflightFailover, future)) {
+      if (identical(_inflightFailover?.future, future)) {
         _inflightFailover = null;
       }
     }
   }
 
   @override
-  Future<void> lockAndZeroize() async {
+  Future<void> lockAndZeroize() =>
+      _teardownInstance(invokeGlobalZeroize: !isTemporaryGateway);
+
+  Future<void> _teardownInstance({required bool invokeGlobalZeroize}) {
+    // Advance lock-request generation on EVERY lock invocation so reconnects
+    // queued behind an ongoing teardown are invalidated by newer locks.
+    _lockRequestSeq++;
     _locked = true;
-    _epoch++;
+    final existing = _teardownInFlight;
+    if (existing != null) {
+      if (!invokeGlobalZeroize || _teardownIncludesGlobalZeroize) {
+        return existing;
+      }
+      final existingUpgrade = _globalUpgradeInFlight;
+      if (existingUpgrade != null) {
+        return existingUpgrade;
+      }
+      final prevGlobal = _globalZeroizeInFlight;
+      final upgradeCompleter = Completer<void>();
+      _globalUpgradeInFlight = upgradeCompleter.future;
+      _globalZeroizeInFlight = upgradeCompleter.future;
+      _globalLockGeneration++;
+      () async {
+        Object? failure;
+        StackTrace? failureStack;
+        try {
+          await existing.catchError((Object _) {});
+          if (prevGlobal != null) {
+            await prevGlobal.catchError((Object _) {});
+          }
+          _ffi.zeroizeAll();
+        } on Object catch (err, st) {
+          failure = err;
+          failureStack = st;
+        } finally {
+          if (identical(_globalUpgradeInFlight, upgradeCompleter.future)) {
+            _globalUpgradeInFlight = null;
+          }
+          if (identical(_globalZeroizeInFlight, upgradeCompleter.future)) {
+            _globalZeroizeInFlight = null;
+          }
+          if (!upgradeCompleter.isCompleted) {
+            if (failure != null) {
+              upgradeCompleter.completeError(failure, failureStack);
+            } else {
+              upgradeCompleter.complete();
+            }
+          }
+        }
+      }();
+      return upgradeCompleter.future;
+    }
+    final lockEpoch = ++_epoch;
     _securityGeneration++;
+    _activeConnectToken = null;
+    _validatingConnectEpoch = -1;
+    _rotationCommitOwner = null;
     _lastWanEndpoint = null;
     _lastLanEndpoints = const <String>[];
     _lastServerSpkiSha256 = '';
@@ -1053,31 +2803,101 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     _syncedProvenanceLoaded = false;
     _hasReconciledWanDiscovery = false;
     _lastSyncedLanEndpointsLower = <String>{};
-    await _clearActiveChannel(clearIdentity: true, forceCloseLeases: true);
-    await _loopbackProxy.stop();
-    // Temporary pairing gateways MUST close ONLY their own handles and
-    // NEVER invoke process-global `_ffi.zeroizeAll()`.
-    if (!isTemporaryGateway) {
-      _ffi.zeroizeAll();
+    final completer = Completer<void>();
+    _teardownInFlight = completer.future;
+    _teardownIncludesGlobalZeroize = invokeGlobalZeroize;
+    final prevGlobal = invokeGlobalZeroize ? _globalZeroizeInFlight : null;
+    if (invokeGlobalZeroize) {
+      _globalZeroizeInFlight = completer.future;
+      _globalLockGeneration++;
     }
-    final closers = List<Future<void> Function()>.from(_activeBridgeClosers);
-    _activeBridgeClosers.clear();
-    await Future.wait(closers.map((fn) => fn()));
-    _emitDisconnected(_epoch, null);
+
+    () async {
+      Object? failure;
+      StackTrace? failureStack;
+      var zeroized = false;
+      try {
+        await _clearActiveChannel(clearIdentity: true, forceCloseLeases: true);
+        await _drainProvisionalChannels();
+        await _loopbackProxy.stop();
+        // Only explicit global lock on a primary gateway may invoke
+        // process-global `_ffi.zeroizeAll()`; adapter dispose closes only owned handles.
+        if (invokeGlobalZeroize) {
+          if (prevGlobal != null) {
+            await prevGlobal.catchError((Object _) {});
+          }
+          _ffi.zeroizeAll();
+          zeroized = true;
+        }
+        final remainingClosers =
+            List<Future<void> Function()>.from(_activeBridgeClosers);
+        _activeBridgeClosers.clear();
+        await Future.wait(remainingClosers.map((fn) async {
+          try {
+            await fn();
+          } on Object {
+            // Best-effort bridge teardown.
+          }
+        }));
+        if (_epoch == lockEpoch) {
+          _failAllAuxWaiters(const IdentityChangedException('连接已断开或身份已切换'));
+          _emitDisconnected(lockEpoch, null);
+        }
+      } on Object catch (err, st) {
+        failure = err;
+        failureStack = st;
+      } finally {
+        if (invokeGlobalZeroize) {
+          if (prevGlobal != null) {
+            await prevGlobal.catchError((Object _) {});
+          }
+          if (!zeroized) {
+            try {
+              _ffi.zeroizeAll();
+            } on Object {
+              // Best-effort global zeroize after teardown error.
+            }
+          }
+        }
+        if (identical(_teardownInFlight, completer.future)) {
+          _teardownInFlight = null;
+          _teardownIncludesGlobalZeroize = false;
+        }
+        if (invokeGlobalZeroize &&
+            identical(_globalZeroizeInFlight, completer.future)) {
+          _globalZeroizeInFlight = null;
+        }
+        if (!completer.isCompleted) {
+          if (failure != null) {
+            completer.completeError(failure, failureStack);
+          } else {
+            completer.complete();
+          }
+        }
+      }
+    }();
+    return completer.future;
   }
 
   @override
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    await lockAndZeroize();
+    await _teardownInstance(invokeGlobalZeroize: false);
     await _stateController.close();
     await _rotationController.close();
   }
 
   _ManagedChannel _requireManagedChannel() {
     final m = _activeManaged;
-    if (_locked || _disposed || m == null || m.retired || !_snapshot.isConnected) {
+    if (_locked ||
+        _disposed ||
+        m == null ||
+        m.retired ||
+        !_snapshot.isConnected ||
+        _activeIdentityKey.isEmpty ||
+        _sessionToken == null ||
+        _sessionToken!.isEmpty) {
       throw const ConnectionFailedException('尚未建立已验证的抗量子安全通道');
     }
     return m;
@@ -1093,13 +2913,155 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     String? bodyFilePath,
     String? responseFilePath,
     bool computeResponseSha256 = false,
+    _ChannelLane lane = _ChannelLane.control,
+    bool allowAuthRetry = true,
+    bool allowAuxReconnectRetry = false,
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+    Object? expectedConnectToken,
+  }) {
+    final isAux = lane != _ChannelLane.control;
+    // Serialize primary-channel requests so concurrent calls on the same
+    // session handle cannot invert 401 vs SESSION_CLOSED delivery order.
+    // Capture security identity BEFORE enqueueing so queued mutations never
+    // execute against a replacement session after lock/identity switch.
+    if (!isAux) {
+      if (isCancelled?.call() == true) {
+        return Future<PqcHttpResponse>.error(const TransferCancelledException());
+      }
+      if (isPaused?.call() == true) {
+        return Future<PqcHttpResponse>.error(const TransferPausedException());
+      }
+      final _ManagedChannel queuedManaged;
+      try {
+        queuedManaged = _requireManagedChannel();
+      } on Object catch (err) {
+        return Future<PqcHttpResponse>.error(err);
+      }
+      final queuedGen = _securityGeneration;
+      final queuedIdentity = _activeIdentityKey;
+      final queuedSessionIdentity = queuedManaged.identityKey;
+      return _runPrimarySerial(
+        queuedGen,
+        () {
+          if (_disposed ||
+              _locked ||
+              _securityGeneration != queuedGen ||
+              !_matchesActiveOrRotatedIdentity(queuedSessionIdentity) ||
+              (queuedIdentity.isNotEmpty &&
+                  !_matchesActiveOrRotatedIdentity(queuedIdentity)) ||
+              (expectedConnectToken != null &&
+                  !identical(_activeConnectToken, expectedConnectToken))) {
+            throw const IdentityChangedException('请求排队期间应用已锁定或身份已切换');
+          }
+          return _executeHttpBody(
+            method: method,
+            path: path,
+            headers: headers,
+            bodyBytes: bodyBytes,
+            bodyFilePath: bodyFilePath,
+            responseFilePath: responseFilePath,
+            computeResponseSha256: computeResponseSha256,
+            lane: lane,
+            allowAuthRetry: allowAuthRetry,
+            allowAuxReconnectRetry: allowAuxReconnectRetry,
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+            expectedConnectToken: expectedConnectToken,
+          );
+        },
+        isCancelled: isCancelled,
+        isPaused: isPaused,
+        registerStopListener: registerStopListener,
+        unregisterStopListener: unregisterStopListener,
+      );
+    }
+    return _executeHttpBody(
+      method: method,
+      path: path,
+      headers: headers,
+      bodyBytes: bodyBytes,
+      bodyFilePath: bodyFilePath,
+      responseFilePath: responseFilePath,
+      computeResponseSha256: computeResponseSha256,
+      lane: lane,
+      allowAuthRetry: allowAuthRetry,
+      allowAuxReconnectRetry: allowAuxReconnectRetry,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
+      expectedConnectToken: expectedConnectToken,
+    );
+  }
+
+  Future<PqcHttpResponse> _executeHttpBody({
+    required String method,
+    required String path,
+    Map<String, String> headers = const <String, String>{},
+    Uint8List? bodyBytes,
+    String? bodyFilePath,
+    String? responseFilePath,
+    bool computeResponseSha256 = false,
+    _ChannelLane lane = _ChannelLane.control,
+    bool allowAuthRetry = true,
+    bool allowAuxReconnectRetry = false,
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+    Object? expectedConnectToken,
   }) async {
-    final managed = _requireManagedChannel();
+    bool ownsRouteState() =>
+        !_disposed &&
+        !_locked &&
+        !_isConnectValidating &&
+        (expectedConnectToken == null ||
+            identical(_activeConnectToken, expectedConnectToken));
+    bool shouldPublishChannelClose() =>
+        !_disposed && !_locked && !_isConnectValidating;
+    if (isCancelled?.call() == true) {
+      throw const TransferCancelledException();
+    }
+    if (isPaused?.call() == true) {
+      throw const TransferPausedException();
+    }
+    final isAux = lane != _ChannelLane.control;
+    final managed = isAux
+        ? await _acquireAuxChannel(
+            lane,
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          )
+        : _requireManagedChannel();
     final callIdentity = managed.identityKey;
     final callGen = _securityGeneration;
-    managed.leases++;
+    final callToken = _sessionToken;
+    if (!isAux) {
+      managed.leases++;
+    }
+    PqcHttpResponse? resp;
+    var needAuthRefresh = false;
+    var claimedAuthRefresh = false;
+    var needAuxRetry = false;
+    var disconnectAfterRelease = false;
+    String? disconnectMessage;
+    Object? disconnectErr;
+
     try {
-      final resp = await (useAsyncIsolates
+      if (isCancelled?.call() == true) {
+        throw const TransferCancelledException();
+      }
+      if (isPaused?.call() == true) {
+        throw const TransferPausedException();
+      }
+      resp = await (useAsyncIsolates
           ? _ffi.httpRequestAsync(
               sessionHandle: managed.channel.sessionHandle,
               method: method,
@@ -1125,34 +3087,291 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
               ),
             ));
       // Only lock/dispose, security-generation advance, or identityKey change
-      // aborts an in-flight lease. Same-identity WAN_FRP <-> LAN_DIRECT hot-swap
-      // keeps `_securityGeneration` stable so the drained lease finishes cleanly.
+      // aborts an in-flight lease. Same-identity hot-swaps keep
+      // `_securityGeneration` stable so drained leases finish cleanly.
       if (_disposed ||
           _locked ||
           callGen != _securityGeneration ||
           !_matchesActiveOrRotatedIdentity(callIdentity)) {
         throw const IdentityChangedException('请求期间应用已锁定或身份已切换');
       }
+      if (resp.status == HttpStatus.unauthorized) {
+        if (isAux) {
+          // Always retire rejected auxiliary handles regardless of retry budget.
+          managed.retired = true;
+          _auxChannels.remove(managed);
+          if (!_hasIdleAuxChannel()) {
+            _stopAuxIdleTimer();
+          }
+        } else if (allowAuthRetry && ownsRouteState()) {
+          // Mark primary before releasing initiating lease so concurrent
+          // followers observing SESSION_CLOSED join refresh without resetting epoch.
+          managed.authRefreshingCount++;
+          claimedAuthRefresh = true;
+          needAuthRefresh = true;
+        }
+        if (isAux && allowAuthRetry) {
+          needAuthRefresh = true;
+        }
+      } else if (isAux && resp.status < 400 && managed.sessionSeq == _sessionSeq) {
+        _refreshAttemptsOnEpisode = 0;
+        _lastRefreshSessionSeq = -1;
+      }
       if (resp.connectionClosed) {
         managed.retired = true;
-        if (identical(_activeManaged, managed) && !_locked && !_disposed) {
+        if (isAux) {
+          _auxChannels.remove(managed);
+          if (!_hasIdleAuxChannel()) {
+            _stopAuxIdleTimer();
+          }
+        } else if (!needAuthRefresh &&
+            !managed.authRefreshing &&
+            identical(_activeManaged, managed) &&
+            shouldPublishChannelClose()) {
           _activeManaged = null;
-          _emitDisconnected(++_epoch, '远端已关闭安全通道', identityKey: _activeIdentityKey);
+          disconnectAfterRelease = true;
+          disconnectMessage = '远端已关闭安全通道';
         }
       }
-      return resp;
     } on PqcCoreException catch (err) {
       if (err.errorCode == 'SESSION_CLOSED' || err.errorCode == 'IO_ERROR') {
         managed.retired = true;
-        if (identical(_activeManaged, managed) && !_locked && !_disposed) {
-          _activeManaged = null;
-          _emitDisconnected(++_epoch, err.message, identityKey: _activeIdentityKey);
+        if (isAux) {
+          _auxChannels.remove(managed);
+          if (!_hasIdleAuxChannel()) {
+            _stopAuxIdleTimer();
+          }
+          if (allowAuxReconnectRetry &&
+              !_disposed &&
+              !_locked &&
+              callGen == _securityGeneration &&
+              _matchesActiveOrRotatedIdentity(callIdentity) &&
+              _snapshot.isConnected) {
+            needAuxRetry = true;
+          } else {
+            rethrow;
+          }
+        } else if (err.errorCode == 'SESSION_CLOSED' &&
+            managed.authRefreshing &&
+            identical(_activeManaged, managed) &&
+            allowAuthRetry &&
+            ownsRouteState() &&
+            (method.toUpperCase() == 'GET' ||
+                method.toUpperCase() == 'HEAD' ||
+                method.toUpperCase() == 'OPTIONS') &&
+            callGen == _securityGeneration) {
+          managed.authRefreshingCount++;
+          claimedAuthRefresh = true;
+          needAuthRefresh = true;
+        } else if (managed.authRefreshing &&
+            identical(_activeManaged, managed)) {
+          rethrow;
+        } else {
+          if (identical(_activeManaged, managed) && shouldPublishChannelClose()) {
+            _activeManaged = null;
+            disconnectAfterRelease = true;
+            disconnectMessage = err.message;
+            disconnectErr = err;
+          }
+          rethrow;
+        }
+      } else {
+        rethrow;
+      }
+    } finally {
+      if (isAux) {
+        _releaseAuxLease(managed, lane);
+      } else {
+        _releaseLease(managed);
+      }
+      if (disconnectAfterRelease && shouldPublishChannelClose()) {
+        _emitDisconnected(
+          ++_epoch,
+          disconnectMessage,
+          identityKey: _activeIdentityKey,
+        );
+        unawaited(_retireAuxChannels(forceClose: false));
+        _failAllAuxWaiters(
+          disconnectErr ?? ConnectionFailedException(disconnectMessage ?? '连接已断开'),
+        );
+      }
+    }
+
+    if (needAuthRefresh) {
+      _RefreshOutcome? refreshOutcome;
+      var exitedByStop = false;
+      try {
+        final refreshFuture = isAux
+            ? _refreshOrJoinForAux401(
+                callGen: callGen,
+                callIdentity: callIdentity,
+                callToken: callToken,
+                callSessionSeq: managed.sessionSeq,
+              ).then((res) => res?.outcome)
+            : _refreshSessionSingleFlight(
+                callToken,
+                callGen,
+                callIdentity,
+                callSessionSeq: managed.sessionSeq,
+              );
+        final hasStop = registerStopListener != null;
+        final stopWake = Completer<void>();
+        void onStop() {
+          if (!stopWake.isCompleted) stopWake.complete();
+        }
+        if (hasStop) registerStopListener(onStop);
+        try {
+          if (isCancelled?.call() == true) {
+            exitedByStop = true;
+            throw const TransferCancelledException();
+          }
+          if (isPaused?.call() == true) {
+            exitedByStop = true;
+            throw const TransferPausedException();
+          }
+          await Future.any<void>(<Future<void>>[
+            refreshFuture.then<void>((_) {}, onError: (Object _) {}),
+            if (hasStop) stopWake.future,
+          ]);
+        } finally {
+          if (hasStop) unregisterStopListener?.call(onStop);
+        }
+        if (isCancelled?.call() == true) {
+          exitedByStop = true;
+          throw const TransferCancelledException();
+        }
+        if (isPaused?.call() == true) {
+          exitedByStop = true;
+          throw const TransferPausedException();
+        }
+        refreshOutcome = await refreshFuture;
+      } finally {
+        if (claimedAuthRefresh && managed.authRefreshingCount > 0) {
+          managed.authRefreshingCount--;
+        }
+        if (claimedAuthRefresh &&
+            !managed.authRefreshing &&
+            (exitedByStop ||
+                refreshOutcome == null ||
+                refreshOutcome == _RefreshOutcome.superseded ||
+                !ownsRouteState())) {
+          _reconcileUnusablePrimaryIfIdle();
         }
       }
-      rethrow;
-    } finally {
-      _releaseLease(managed);
+      if (isCancelled?.call() == true) {
+        throw const TransferCancelledException();
+      }
+      if (isPaused?.call() == true) {
+        throw const TransferPausedException();
+      }
+      if (refreshOutcome == null) {
+        if (resp == null) {
+          throw const PqcCoreException(
+            errorCode: 'SESSION_CLOSED',
+            message: '辅助通道鉴权刷新额度已耗尽',
+          );
+        }
+        return resp;
+      }
+      if (refreshOutcome == _RefreshOutcome.refreshed &&
+          ownsRouteState() &&
+          callGen == _securityGeneration &&
+          _snapshot.isConnected) {
+        if (isCancelled?.call() == true) {
+          throw const TransferCancelledException();
+        }
+        if (isPaused?.call() == true) {
+          throw const TransferPausedException();
+        }
+        return _executeHttpBody(
+          method: method,
+          path: path,
+          headers: headers,
+          bodyBytes: bodyBytes,
+          bodyFilePath: bodyFilePath,
+          responseFilePath: responseFilePath,
+          computeResponseSha256: computeResponseSha256,
+          lane: lane,
+          allowAuthRetry: false,
+          allowAuxReconnectRetry: allowAuxReconnectRetry,
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+          expectedConnectToken: expectedConnectToken,
+        );
+      }
+      if (refreshOutcome == _RefreshOutcome.superseded) {
+        // Reconcile if the superseded refresh released the final guard on a
+        // retired/closed primary, while respecting newer validation/rotation owners.
+        _reconcileUnusablePrimaryIfIdle();
+        if (resp == null) {
+          throw const PqcCoreException(
+            errorCode: 'SESSION_CLOSED',
+            message: '主通道鉴权刷新期间连接已切换',
+          );
+        }
+        return resp;
+      }
+      if (((resp?.connectionClosed ?? true) || managed.retired) &&
+          !isAux &&
+          !managed.authRefreshing &&
+          identical(_activeManaged, managed) &&
+          ownsRouteState()) {
+        managed.retired = true;
+        _activeManaged = null;
+        _emitDisconnected(
+          ++_epoch,
+          '远端已关闭安全通道',
+          identityKey: _activeIdentityKey,
+        );
+        unawaited(_retireAuxChannels(forceClose: false));
+        _failAllAuxWaiters(const ConnectionFailedException('远端已关闭安全通道'));
+      }
+      if (resp == null) {
+        throw const PqcCoreException(
+          errorCode: 'SESSION_CLOSED',
+          message: '主通道鉴权刷新期间连接已关闭',
+        );
+      }
+      return resp;
     }
+
+    if (needAuxRetry) {
+      if (isCancelled?.call() == true) {
+        throw const TransferCancelledException();
+      }
+      if (isPaused?.call() == true) {
+        throw const TransferPausedException();
+      }
+      if (!_disposed &&
+          !_locked &&
+          callGen == _securityGeneration &&
+          _matchesActiveOrRotatedIdentity(callIdentity) &&
+          _snapshot.isConnected) {
+        return _executeHttpBody(
+          method: method,
+          path: path,
+          headers: headers,
+          bodyBytes: bodyBytes,
+          bodyFilePath: bodyFilePath,
+          responseFilePath: responseFilePath,
+          computeResponseSha256: computeResponseSha256,
+          lane: lane,
+          allowAuthRetry: allowAuthRetry,
+          allowAuxReconnectRetry: false,
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+        );
+      }
+      if (resp == null) {
+        throw const IdentityChangedException('重试期间应用已锁定或身份已切换');
+      }
+    }
+
+    return resp!;
   }
 
   Future<PqcHttpResponse> _sendJson({
@@ -1160,6 +3379,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required String path,
     Object? jsonBody,
     Map<String, String> headers = const <String, String>{},
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+    Object? expectedConnectToken,
   }) {
     final mergedHeaders = <String, String>{...headers};
     Uint8List? bodyBytes;
@@ -1172,6 +3396,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       path: path,
       headers: mergedHeaders,
       bodyBytes: bodyBytes,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
+      expectedConnectToken: expectedConnectToken,
     );
   }
 
@@ -1206,12 +3435,53 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     return err is ConnectionFailedException;
   }
 
+  Future<T> _awaitWithStop<T>(
+    Future<T> future, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) async {
+    // Attach error handler up front so already-stopped callers never leak an
+    // unhandled async error from `future`.
+    final settled = future.then<void>((_) {}, onError: (Object _) {});
+    final hasStop = registerStopListener != null;
+    final stopWake = Completer<void>();
+    void onStop() {
+      if (!stopWake.isCompleted) stopWake.complete();
+    }
+    if (hasStop) registerStopListener(onStop);
+    try {
+      if (isCancelled?.call() == true) {
+        throw const TransferCancelledException();
+      }
+      if (isPaused?.call() == true) {
+        throw const TransferPausedException();
+      }
+      await Future.any<void>(<Future<void>>[
+        settled,
+        if (hasStop) stopWake.future,
+      ]);
+    } finally {
+      if (hasStop) unregisterStopListener?.call(onStop);
+    }
+    if (isCancelled?.call() == true) {
+      throw const TransferCancelledException();
+    }
+    if (isPaused?.call() == true) {
+      throw const TransferPausedException();
+    }
+    return await future;
+  }
+
   Future<T> _runWithRouteFailover<T>({
     required String expectedIdentityKey,
     required int expectedGeneration,
     required Future<T> Function() action,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
   }) async {
     for (var attempt = 0; ; attempt++) {
       _requireSameIdentity(expectedIdentityKey, expectedGeneration);
@@ -1233,7 +3503,13 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         final delayMs =
             reconnectBackoff.inMilliseconds * (1 << (attempt > 3 ? 3 : attempt));
         if (delayMs > 0) {
-          await Future<void>.delayed(Duration(milliseconds: delayMs));
+          await _awaitWithStop<void>(
+            Future<void>.delayed(Duration(milliseconds: delayMs)),
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          );
         }
         _requireSameIdentity(expectedIdentityKey, expectedGeneration);
         if (isCancelled?.call() == true) {
@@ -1242,8 +3518,20 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         if (isPaused?.call() == true) {
           throw const TransferPausedException();
         }
-        final reconnected = await failoverAndReconnect();
+        final reconnected = await _awaitWithStop<PinnedPqChannel?>(
+          _failoverAndReconnectInternal(forceReprobe: attempt >= 1),
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+        );
         _requireSameIdentity(expectedIdentityKey, expectedGeneration);
+        if (isCancelled?.call() == true) {
+          throw const TransferCancelledException();
+        }
+        if (isPaused?.call() == true) {
+          throw const TransferPausedException();
+        }
         if (reconnected == null && attempt + 1 >= maxReconnectAttempts) {
           rethrow;
         }
@@ -1258,112 +3546,330 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     Future<void> Function(DevicePqcKeyBundle newBundle)? rollbackPersistedBundle,
     void Function(String spkiSha256, String oldKeyId, String newKeyId)? onRotationPairReady,
   }) async {
-    final cleanLabel = keyLabel.trim();
-    if (cleanLabel.isEmpty || isTempHandshakeKeyLabel(cleanLabel)) {
-      throw ArgumentError.value(keyLabel, 'keyLabel', '正式设备备注不能为空且不能使用「$kTempHandshakeLabelPrefix」前缀');
+    if (_rotationInFlight) {
+      throw const ConnectionFailedException('设备密钥轮换正在进行中，请勿重复发起');
     }
-    final oldManaged = _requireManagedChannel();
-    final oldPrincipal = _currentPrincipal ?? (throw const ConnectionFailedException('当前会话缺少已验证设备身份'));
-    final oldKeyId = oldPrincipal.keyId, oldIdentityKey = _activeIdentityKey;
-    final oldSpki = oldManaged.channel.verifiedSpkiSha256, startGen = _securityGeneration;
-    final newBundle = _ffi.generateDeviceKeys();
-    if (newBundle.keyId.toLowerCase() == oldKeyId.toLowerCase()) {
-      throw const PqcCoreException(errorCode: 'CRYPTO_ERROR', message: '新生成密钥与当前密钥冲突，已中止换钥');
-    }
-    var serverKeyAttempted = false, persisted = false;
-    PqcConnectOutcome? dialedOutcome;
-    Future<void> Function()? dialedCloser;
-    bool stillBound() => !_disposed && !_locked && _securityGeneration == startGen &&
-        _activeManaged != null && !_activeManaged!.retired && _activeManaged!.channel.verifiedSpkiSha256 == oldSpki;
+    _rotationInFlight = true;
     try {
-      serverKeyAttempted = true;
-      final newRec = await addDeviceKey(
-        keyLabel: cleanLabel, ed25519PubB64: newBundle.ed25519PubB64, mldsa65PubB64: newBundle.mldsa65PubB64,
-      );
-      if (!stillBound() || !identical(_activeManaged, oldManaged)) throw const IdentityChangedException('换钥期间应用已锁定或身份已切换');
-      final route = oldManaged.channel.routeKind;
-      final dialed = await _dialVerifiedEndpoint(
-        endpoint: EndpointAddress.parse(oldManaged.channel.endpoint), routeKind: route, serverSpkiSha256: oldSpki,
-        expectedServerMldsa65Sha256: oldManaged.channel.serverMldsa65Sha256, keys: newBundle, proxyMode: _lastProxyMode,
-        timeout: route == PqRouteKind.lanDirect ? lanProbeTimeout : wanConnectTimeout, expectedEpoch: _epoch,
-      );
-      dialedOutcome = dialed.outcome;
-      dialedCloser = dialed.bridgeCloser;
-      if (dialedOutcome.principal == null || dialedOutcome.keyId.toLowerCase() != newBundle.keyId.toLowerCase()) {
-        throw const PqcCoreException(errorCode: 'AUTH_REJECTED', message: '新密钥握手验通结果异常，已中止换钥');
+      final cleanLabel = keyLabel.trim();
+      if (cleanLabel.isEmpty || isTempHandshakeKeyLabel(cleanLabel)) {
+        throw ArgumentError.value(keyLabel, 'keyLabel', '正式设备备注不能为空且不能使用「$kTempHandshakeLabelPrefix」前缀');
       }
-      if (!stillBound() || !identical(_activeManaged, oldManaged)) throw const IdentityChangedException('换钥期间应用已锁定或身份已切换');
-      onRotationPairReady?.call(oldSpki, oldKeyId, newBundle.keyId);
-      await persistNewBundle(newBundle);
-      persisted = true;
-      final cur = _activeManaged;
-      if (!stillBound() || (cur != null && cur.channel.verifiedSpkiSha256 != oldSpki)) {
-        _ffi.closeSession(dialedOutcome.channel.sessionHandle);
+      final oldManaged = _requireManagedChannel();
+      final oldPrincipal = _currentPrincipal ?? (throw const ConnectionFailedException('当前会话缺少已验证设备身份'));
+      final oldKeyId = oldPrincipal.keyId, oldIdentityKey = _activeIdentityKey;
+      final oldSpki = oldManaged.channel.verifiedSpkiSha256, startGen = _securityGeneration;
+      final startTrustSeq = _trustConfigSeq;
+      final startGlobalLockGen = _globalLockGeneration;
+      final newBundle = _ffi.generateDeviceKeys();
+      if (newBundle.keyId.toLowerCase() == oldKeyId.toLowerCase()) {
+        throw const PqcCoreException(errorCode: 'CRYPTO_ERROR', message: '新生成密钥与当前密钥冲突，已中止换钥');
+      }
+      var serverKeyAttempted = false, persisted = false;
+      PqcConnectOutcome? dialedOutcome;
+      Future<void> Function()? dialedCloser;
+      ({int sessionHandle, Future<void> Function()? bridgeCloser})? provisionalEntry;
+      bool stillBound() => !_disposed && !_locked && _securityGeneration == startGen &&
+          _isGlobalLockCurrent(startGlobalLockGen) &&
+          _activeManaged != null && !_activeManaged!.retired && _activeManaged!.channel.verifiedSpkiSha256 == oldSpki;
+      try {
+        serverKeyAttempted = true;
+        bool sameOldSession() =>
+            stillBound() &&
+            _activeIdentityKey == oldIdentityKey &&
+            _currentPrincipal?.keyId.toLowerCase() == oldKeyId.toLowerCase() &&
+            _activeManaged!.channel.serverMldsa65Sha256 ==
+                oldManaged.channel.serverMldsa65Sha256;
+        final newRec = await addDeviceKey(
+          keyLabel: cleanLabel, ed25519PubB64: newBundle.ed25519PubB64, mldsa65PubB64: newBundle.mldsa65PubB64,
+        );
+        if (!sameOldSession()) throw const IdentityChangedException('换钥期间应用已锁定或身份已切换');
+        final activeBeforeDial = _activeManaged!;
+        final route = activeBeforeDial.channel.routeKind;
+        final dialed = await _dialVerifiedEndpoint(
+          endpoint: EndpointAddress.parse(activeBeforeDial.channel.endpoint), routeKind: route, serverSpkiSha256: oldSpki,
+          expectedServerMldsa65Sha256: activeBeforeDial.channel.serverMldsa65Sha256, keys: newBundle, proxyMode: _lastProxyMode,
+          timeout: route == PqRouteKind.lanDirect ? lanProbeTimeout : wanConnectTimeout, expectedEpoch: _epoch,
+          expectedGlobalLockGen: startGlobalLockGen,
+        );
+        dialedOutcome = dialed.outcome;
+        dialedCloser = dialed.bridgeCloser;
+        final entry = (
+          sessionHandle: dialedOutcome.channel.sessionHandle,
+          bridgeCloser: dialedCloser,
+        );
+        provisionalEntry = entry;
+        _provisionalChannels.add(entry);
+        if (dialedOutcome.principal == null || dialedOutcome.keyId.toLowerCase() != newBundle.keyId.toLowerCase()) {
+          throw const PqcCoreException(errorCode: 'AUTH_REJECTED', message: '新密钥握手验通结果异常，已中止换钥');
+        }
+        if (!sameOldSession()) throw const IdentityChangedException('换钥期间应用已锁定或身份已切换');
+        onRotationPairReady?.call(oldSpki, oldKeyId, newBundle.keyId);
+        final commitOwner = (
+          token: Object(),
+          generation: startGen,
+          identityKey: oldIdentityKey,
+        );
+        _rotationCommitOwner = commitOwner;
+        bool canInstallNew;
+        try {
+          await persistNewBundle(newBundle);
+          persisted = true;
+          // Blacklist oldIdentityKey immediately after persistence succeeds,
+          // regardless of promotion outcome, while lease-drain aliases stay separate.
+          _supersededIdentityKeys.add(oldIdentityKey);
+          final curCheck = _activeManaged;
+          canInstallNew = !_disposed &&
+              !_locked &&
+              !_isPinValidating &&
+              _isGlobalLockCurrent(startGlobalLockGen) &&
+              _trustConfigSeq == startTrustSeq &&
+              _securityGeneration == startGen &&
+              _activeIdentityKey == oldIdentityKey &&
+              _provisionalChannels.contains(entry) &&
+              (curCheck == null || curCheck.channel.verifiedSpkiSha256 == oldSpki);
+          if (canInstallNew) {
+            // Advance epoch strictly when installing B so stale persistence
+            // completions cannot disrupt newer sessions.
+            _epoch++;
+          }
+        } finally {
+          if (identical(_rotationCommitOwner?.token, commitOwner.token)) {
+            _rotationCommitOwner = null;
+          }
+        }
+        void evictSupersededAfterPersisted() {
+          // Track superseded credential identity unconditionally even if
+          // _activeIdentityKey was transiently cleared before B committed.
+          _supersededIdentityKeys.add(oldIdentityKey);
+          if (_activeIdentityKey != oldIdentityKey) return;
+          // Replacement bundle is already persisted while promotion lost ownership:
+          // synchronously evict superseded A credentials AND retire live A channels
+          // before any asynchronous bridge cleanup so suspended pin validations or
+          // queued callers can never observe or reuse A.
+          _securityGeneration++;
+          _activeIdentityKey = '';
+          _activeSessionKeyBundle = null;
+          _sessionToken = null;
+          _currentPrincipal = null;
+          _lastServerSpkiSha256 = '';
+          _lastServerMldsa65Sha256 = null;
+          _rotatedIdentityAliases.clear();
+          _loopbackProxy.setActiveIdentityKey('');
+          final detached = _activeManaged;
+          _activeManaged = null;
+          if (detached != null) {
+            detached.retired = true;
+            if (!detached.closed && !_retiredChannels.contains(detached)) {
+              _retiredChannels.add(detached);
+            }
+          }
+          _failAllAuxWaiters(
+            const IdentityChangedException('密钥轮换已落盘，请使用新密钥重新连接'),
+          );
+          if (!_isPinValidating &&
+              !_disposed &&
+              !_locked &&
+              _snapshot.isConnected) {
+            _emitDisconnected(++_epoch, '密钥轮换已落盘，请使用新密钥重新连接');
+          }
+          if (detached != null) {
+            unawaited(_retireManaged(detached, forceClose: false));
+          }
+          unawaited(_retireAuxChannels(forceClose: false));
+        }
+        final cur = _activeManaged;
+        if (!canInstallNew) {
+          final removedProvisional = _provisionalChannels.remove(entry);
+          if (removedProvisional) {
+            _ffi.closeSession(entry.sessionHandle);
+          }
+          provisionalEntry = null;
+          dialedOutcome = null;
+          dialedCloser = null;
+          // Evict superseded credentials synchronously BEFORE awaiting bridge close.
+          if (persisted) {
+            evictSupersededAfterPersisted();
+          }
+          if (removedProvisional) {
+            await _closeBridgeCloser(entry.bridgeCloser);
+          }
+          // Wake or finalize waiters if the active primary retired during commit.
+          final live = _activeManaged;
+          if (live != null &&
+              live.retired &&
+              !live.authRefreshing &&
+              !_isPinValidating &&
+              !_disposed &&
+              !_locked &&
+              _snapshot.isConnected) {
+            _activeManaged = null;
+            if (!live.closed && !_retiredChannels.contains(live)) {
+              _retiredChannels.add(live);
+            }
+            _emitDisconnected(
+              ++_epoch,
+              '远端已关闭安全通道',
+              identityKey: _activeIdentityKey,
+            );
+            unawaited(_retireManaged(live, forceClose: false));
+            unawaited(_retireAuxChannels(forceClose: false));
+            _failAllAuxWaiters(const ConnectionFailedException('远端已关闭安全通道'));
+          } else {
+            _dispatchAuxWaiters();
+          }
+          return DeviceKeyRotationResult(
+            oldKeyId: oldKeyId, newBundle: newBundle, newKeyRecord: newRec,
+            oldKeyDeleted: false, oldKeyDeletionDeferred: false, routeSnapshot: _snapshot,
+          );
+        }
+        final newId = _composeIdentityKey(oldSpki, newBundle.keyId);
+        if (!_provisionalChannels.remove(entry)) {
+          provisionalEntry = null;
+          dialedOutcome = null;
+          dialedCloser = null;
+          if (persisted) {
+            evictSupersededAfterPersisted();
+          }
+          _dispatchAuxWaiters();
+          return DeviceKeyRotationResult(
+            oldKeyId: oldKeyId, newBundle: newBundle, newKeyRecord: newRec,
+            oldKeyDeleted: false, oldKeyDeletionDeferred: false, routeSnapshot: _snapshot,
+          );
+        }
+        _sessionSeq++;
+        provisionalEntry = null;
+        final newManaged = _ManagedChannel(
+          channel: dialedOutcome.channel,
+          identityKey: newId,
+          bridgeCloser: dialedCloser,
+          isPrimary: true,
+          sessionSeq: _sessionSeq,
+        );
+        final transferred = dialedOutcome;
         dialedOutcome = null;
-        await _closeBridgeCloser(dialedCloser);
         dialedCloser = null;
+        bool sameNewIdentity() => stillBound() && _activeIdentityKey == newId &&
+            _currentPrincipal?.keyId.toLowerCase() == newBundle.keyId.toLowerCase();
+        _stopAuxIdleTimer();
+        final drainedAux = List<_ManagedChannel>.from(_auxChannels);
+        _auxChannels.clear();
+        final foreignAux =
+            drainedAux.where((c) => !c.closed && c.identityKey != oldIdentityKey).toList(growable: false);
+        final toDrain = <_ManagedChannel>{
+          if (!oldManaged.closed) oldManaged,
+          if (cur != null && !cur.closed && cur.identityKey == oldIdentityKey) cur,
+          ...drainedAux.where((c) => !c.closed && c.identityKey == oldIdentityKey),
+          ..._retiredChannels.where((c) => !c.closed && c.identityKey == oldIdentityKey),
+        }.toList(growable: false);
+        // Synchronously mark retired and register every handle before any await.
+        for (final ch in <Iterable<_ManagedChannel>>[foreignAux, toDrain].expand((x) => x)) {
+          ch.retired = true;
+          if (!ch.closed && !_retiredChannels.contains(ch)) {
+            _retiredChannels.add(ch);
+          }
+        }
+        _rotatedIdentityAliases[oldIdentityKey] = newId;
+        // Atomically rebind queued waiters from old identity A to rotated identity B.
+        for (final waiter in _auxWaitQueue) {
+          if (waiter.generation == startGen && waiter.identityKey == oldIdentityKey) {
+            waiter.identityKey = newId;
+          }
+        }
+        _activeConnectToken = null;
+        _activeManaged = newManaged;
+        _inflightSessionRefresh = null;
+        _currentPrincipal = transferred.principal;
+        _sessionToken = transferred.sessionToken;
+        _activeIdentityKey = newId;
+        _activeSessionKeyBundle = newBundle;
+        _lastServerSpkiSha256 = oldSpki;
+        _lastServerMldsa65Sha256 = transferred.channel.serverMldsa65Sha256;
+        _consecutiveAuxDialFailures = 0;
+        _auxDialPausedForFailure = false;
+        _lastAuxDialError = null;
+        _refreshAttemptsOnEpisode = 0;
+        _lastRefreshSessionSeq = -1;
+        _loopbackProxy.rebindActiveIdentityKey(oldIdentityKey, newId);
+        if (!_rotationController.isClosed) _rotationController.add((oldIdentityKey: oldIdentityKey, newIdentityKey: newId));
+        _emitConnectedSnapshot(channel: transferred.channel, epoch: ++_epoch, identityKey: newId);
+        for (final ch in foreignAux) {
+          unawaited(_retireManaged(ch, forceClose: true));
+        }
+        _dispatchAuxWaiters();
+        final deadline = DateTime.now().add(const Duration(seconds: 3));
+        while (toDrain.any((ch) => ch.leases > 0) && DateTime.now().isBefore(deadline) && sameNewIdentity()) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        final busy = toDrain.where((ch) => ch.leases > 0).toList(), idle = toDrain.where((ch) => ch.leases <= 0).toList();
+        var remaining = busy.length, oldDeleted = false;
+        for (final ch in busy) {
+          final prev = ch.onDrained;
+          var fired = false;
+          ch.onDrained = () async {
+            if (fired) return;
+            fired = true;
+            await prev?.call();
+            if (--remaining == 0 && sameNewIdentity()) await _deleteDeviceKeyIdempotent(oldKeyId).catchError((_) {});
+          };
+        }
+        for (final ch in idle) { await _retireManaged(ch, forceClose: true); }
+        for (final ch in busy) { await _retireManaged(ch, forceClose: false); }
+        if (busy.isEmpty && sameNewIdentity()) {
+          try { await _deleteDeviceKeyIdempotent(oldKeyId); oldDeleted = true; } on Object { /* best-effort */ }
+        }
         return DeviceKeyRotationResult(
           oldKeyId: oldKeyId, newBundle: newBundle, newKeyRecord: newRec,
-          oldKeyDeleted: false, oldKeyDeletionDeferred: false, routeSnapshot: _snapshot,
+          oldKeyDeleted: oldDeleted, oldKeyDeletionDeferred: busy.isNotEmpty, routeSnapshot: _snapshot,
         );
+      } on Object catch (err) {
+        final heldProvisional = provisionalEntry;
+        provisionalEntry = null;
+        if (heldProvisional != null) {
+          if (_provisionalChannels.remove(heldProvisional)) {
+            _ffi.closeSession(heldProvisional.sessionHandle);
+            await _closeBridgeCloser(heldProvisional.bridgeCloser);
+          }
+        } else {
+          if (dialedOutcome != null) _ffi.closeSession(dialedOutcome.channel.sessionHandle);
+          await _closeBridgeCloser(dialedCloser);
+        }
+        if (!persisted && serverKeyAttempted && stillBound() && !err.toString().contains('LOCAL_KEY_UNCERTAIN')) {
+          await _deleteDeviceKeyIdempotent(newBundle.keyId).catchError((_) {});
+        } else if (persisted && rollbackPersistedBundle != null) {
+          await rollbackPersistedBundle(newBundle);
+          _supersededIdentityKeys.remove(oldIdentityKey);
+        }
+        final cur = _activeManaged;
+        if (cur != null &&
+            cur.retired &&
+            !cur.authRefreshing &&
+            !_isPinValidating &&
+            !_disposed &&
+            !_locked &&
+            _securityGeneration == startGen &&
+            _activeIdentityKey == oldIdentityKey) {
+          _activeManaged = null;
+          if (!cur.closed && !_retiredChannels.contains(cur)) {
+            _retiredChannels.add(cur);
+          }
+          _emitDisconnected(
+            ++_epoch,
+            '换钥提交失败且原安全通道已关闭',
+            identityKey: _activeIdentityKey,
+          );
+          unawaited(_retireManaged(cur, forceClose: false));
+          unawaited(_retireAuxChannels(forceClose: false));
+          _failAllAuxWaiters(
+            const ConnectionFailedException('换钥提交失败且原安全通道已关闭'),
+          );
+        } else {
+          _dispatchAuxWaiters();
+        }
+        rethrow;
       }
-      final newId = _composeIdentityKey(oldSpki, newBundle.keyId);
-      final newManaged = _ManagedChannel(channel: dialedOutcome.channel, identityKey: newId, bridgeCloser: dialedCloser);
-      final transferred = dialedOutcome;
-      dialedOutcome = null;
-      dialedCloser = null;
-      bool sameNewIdentity() => stillBound() && _activeIdentityKey == newId &&
-          _currentPrincipal?.keyId.toLowerCase() == newBundle.keyId.toLowerCase();
-      final toDrain = <_ManagedChannel>{
-        if (!oldManaged.closed) oldManaged,
-        if (cur != null && !cur.closed && cur.identityKey == oldIdentityKey) cur,
-        ..._retiredChannels.where((c) => !c.closed && c.identityKey == oldIdentityKey),
-      }.toList(growable: false);
-      _rotatedIdentityAliases[oldIdentityKey] = newId;
-      _activeManaged = newManaged;
-      _currentPrincipal = transferred.principal;
-      _sessionToken = transferred.sessionToken;
-      _activeIdentityKey = newId;
-      _lastServerSpkiSha256 = oldSpki;
-      _lastServerMldsa65Sha256 = transferred.channel.serverMldsa65Sha256;
-      _loopbackProxy.rebindActiveIdentityKey(oldIdentityKey, newId);
-      if (!_rotationController.isClosed) _rotationController.add((oldIdentityKey: oldIdentityKey, newIdentityKey: newId));
-      _emitConnectedSnapshot(channel: transferred.channel, epoch: ++_epoch, identityKey: newId);
-      for (final ch in toDrain) { ch.retired = true; }
-      final deadline = DateTime.now().add(const Duration(seconds: 3));
-      while (toDrain.any((ch) => ch.leases > 0) && DateTime.now().isBefore(deadline) && sameNewIdentity()) {
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-      }
-      final busy = toDrain.where((ch) => ch.leases > 0).toList(), idle = toDrain.where((ch) => ch.leases <= 0).toList();
-      var remaining = busy.length, oldDeleted = false;
-      for (final ch in busy) {
-        final prev = ch.onDrained;
-        var fired = false;
-        ch.onDrained = () async {
-          if (fired) return;
-          fired = true;
-          await prev?.call();
-          if (--remaining == 0 && sameNewIdentity()) await _deleteDeviceKeyIdempotent(oldKeyId).catchError((_) {});
-        };
-      }
-      for (final ch in idle) { await _retireManaged(ch, forceClose: true); }
-      for (final ch in busy) { await _retireManaged(ch, forceClose: false); }
-      if (busy.isEmpty && sameNewIdentity()) {
-        try { await _deleteDeviceKeyIdempotent(oldKeyId); oldDeleted = true; } on Object { /* best-effort */ }
-      }
-      return DeviceKeyRotationResult(
-        oldKeyId: oldKeyId, newBundle: newBundle, newKeyRecord: newRec,
-        oldKeyDeleted: oldDeleted, oldKeyDeletionDeferred: busy.isNotEmpty, routeSnapshot: _snapshot,
-      );
-    } on Object catch (err) {
-      if (dialedOutcome != null) _ffi.closeSession(dialedOutcome.channel.sessionHandle);
-      await _closeBridgeCloser(dialedCloser);
-      if (!persisted && serverKeyAttempted && stillBound() && !err.toString().contains('LOCAL_KEY_UNCERTAIN')) {
-        await _deleteDeviceKeyIdempotent(newBundle.keyId).catchError((_) {});
-      } else if (persisted && rollbackPersistedBundle != null) {
-        await rollbackPersistedBundle(newBundle);
-      }
-      rethrow;
+    } finally {
+      _rotationInFlight = false;
     }
   }
 
@@ -1385,9 +3891,20 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     String path,
     String field,
     String action,
-    T Function(Map<String, dynamic>) decode,
-  ) async {
-    final resp = await _sendJson(method: 'GET', path: path);
+    T Function(Map<String, dynamic>) decode, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) async {
+    final resp = await _sendJson(
+      method: 'GET',
+      path: path,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
+    );
     _ensureStatus(resp, const <int>{200}, action);
     final raw = resp.bodyJson[field];
     if (raw is! List) throw FormatException('Malformed $path payload');
@@ -1400,9 +3917,19 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       );
 
   @override
-  Future<SystemEndpointsInfo> fetchSystemEndpoints({bool persistLanCache = false}) async {
+  Future<SystemEndpointsInfo> fetchSystemEndpoints({bool persistLanCache = false}) =>
+      _fetchSystemEndpointsInternal(persistLanCache: persistLanCache);
+
+  Future<SystemEndpointsInfo> _fetchSystemEndpointsInternal({
+    bool persistLanCache = false,
+    Object? expectedConnectToken,
+  }) async {
     final ch = _requireChannel();
-    final resp = await _sendJson(method: 'GET', path: '/drive/v1/system/endpoints');
+    final resp = await _sendJson(
+      method: 'GET',
+      path: '/drive/v1/system/endpoints',
+      expectedConnectToken: expectedConnectToken,
+    );
     _ensureStatus(resp, const <int>{200}, '获取局域网发现清单');
     final json = resp.bodyJson;
     final lanRaw = json['lan_endpoints'];
@@ -1423,7 +3950,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       fsStrongSnapshot: strong,
     );
     if (persistLanCache) {
-      await _persistDiscoveredLanEndpoints(info.lanEndpoints, expectedGeneration: _securityGeneration);
+      await _persistDiscoveredLanEndpoints(
+        info.lanEndpoints,
+        expectedGeneration: _securityGeneration,
+        expectedConnectToken: expectedConnectToken,
+      );
     }
     return info;
   }
@@ -1438,6 +3969,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     final resp = await _executeHttp(
       method: 'GET',
       path: '/drive/v1/fs/thumbnail?path=$encoded&max_px=${maxPx.clamp(128, 1024)}&q=${quality.clamp(40, 90)}',
+      lane: _ChannelLane.thumbnail,
+      allowAuxReconnectRetry: true,
     );
     if (resp.status == HttpStatus.notFound || resp.status == HttpStatus.unsupportedMediaType) {
       return null;
@@ -1477,11 +4010,23 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   }
 
   @override
-  Future<GatewayFileEntry> stat(String path) async {
+  Future<GatewayFileEntry> stat(String path) => _statInternal(path);
+
+  Future<GatewayFileEntry> _statInternal(
+    String path, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) async {
     final encoded = Uri.encodeComponent(path);
     final resp = await _executeHttp(
       method: 'HEAD',
       path: '/drive/v1/fs/content?path=$encoded',
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     _ensureStatus(resp, const <int>{200}, '查询文件元数据');
     final lenHeader = resp.header('content-length');
@@ -1539,6 +4084,27 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required int offset,
     required int length,
     String? ifRange,
+  }) =>
+      _readRangeInternal(
+        path: path,
+        offset: offset,
+        length: length,
+        ifRange: ifRange,
+        lane: (offset == 0 && length <= 4096)
+            ? _ChannelLane.thumbnail
+            : _ChannelLane.bulkTransfer,
+      );
+
+  Future<GatewayRangeReadResult> _readRangeInternal({
+    required String path,
+    required int offset,
+    required int length,
+    String? ifRange,
+    required _ChannelLane lane,
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
   }) async {
     if (offset < 0 || length <= 0) {
       throw ArgumentError('offset must be >= 0 and length must be > 0');
@@ -1554,6 +4120,11 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       method: 'GET',
       path: '/drive/v1/fs/content?path=$encoded',
       headers: headers,
+      lane: lane,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     _ensureStatus(resp, const <int>{200, 206}, '区间读取');
     final reliableHeader = resp.header('x-snapshot-reliable')?.toLowerCase();
@@ -1639,6 +4210,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         'X-Content-SHA256': contentSha256Hex.toLowerCase(),
       },
       bodyBytes: bytes,
+      lane: _ChannelLane.bulkTransfer,
     );
     _ensureStatus(resp, const <int>{200, 201}, '小文件直传');
   }
@@ -1679,6 +4251,23 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required int totalBytes,
     required int chunkBytes,
     required String expectedSha256Hex,
+  }) =>
+      _initChunkedUploadInternal(
+        targetPath: targetPath,
+        totalBytes: totalBytes,
+        chunkBytes: chunkBytes,
+        expectedSha256Hex: expectedSha256Hex,
+      );
+
+  Future<UploadSessionInit> _initChunkedUploadInternal({
+    required String targetPath,
+    required int totalBytes,
+    required int chunkBytes,
+    required String expectedSha256Hex,
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
   }) async {
     if (totalBytes < 0) {
       throw ArgumentError.value(totalBytes, 'totalBytes', 'must not be negative');
@@ -1695,6 +4284,10 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         'chunk_bytes': chunkBytes,
         'expected_sha256': expectedSha256Hex.toLowerCase(),
       },
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     _ensureStatus(resp, const <int>{201}, '初始化分片上传');
     final json = resp.bodyJson;
@@ -1738,6 +4331,23 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     required int chunkIndex,
     required Uint8List bytes,
     required String chunkSha256Hex,
+  }) =>
+      _uploadChunkInternal(
+        uploadId: uploadId,
+        chunkIndex: chunkIndex,
+        bytes: bytes,
+        chunkSha256Hex: chunkSha256Hex,
+      );
+
+  Future<void> _uploadChunkInternal({
+    required String uploadId,
+    required int chunkIndex,
+    required Uint8List bytes,
+    required String chunkSha256Hex,
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
   }) async {
     _requireHex32Id(uploadId, 'uploadId');
     if (chunkIndex < 0) {
@@ -1750,16 +4360,34 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         'X-Chunk-SHA256': chunkSha256Hex.toLowerCase(),
       },
       bodyBytes: bytes,
+      lane: _ChannelLane.bulkTransfer,
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     _ensureStatus(resp, const <int>{200}, '上传分片 #$chunkIndex');
   }
 
   @override
-  Future<void> completeChunkedUpload(String uploadId) async {
+  Future<void> completeChunkedUpload(String uploadId) =>
+      _completeChunkedUploadInternal(uploadId);
+
+  Future<void> _completeChunkedUploadInternal(
+    String uploadId, {
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) async {
     _requireHex32Id(uploadId, 'uploadId');
     final resp = await _sendJson(
       method: 'POST',
       path: '/drive/v1/uploads/$uploadId/complete',
+      isCancelled: isCancelled,
+      isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     _ensureStatus(resp, const <int>{200}, '提交合并分片上传');
   }
@@ -1806,6 +4434,8 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     void Function(String uploadId)? onUploadIdAssigned,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
     void Function(int transferredBytes, int totalBytes)? onProgress,
   }) async {
     final startGen = _securityGeneration;
@@ -1833,6 +4463,21 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       Uint8List receivedBitmap = Uint8List(0);
 
       Future<void> tryDeleteTaskBestEffort(String id) async {
+        if (_disposed ||
+            _locked ||
+            _securityGeneration != startGen ||
+            !_matchesActiveOrRotatedIdentity(identityKey)) {
+          return;
+        }
+        // Never stall cancellation behind any active primary-channel operation,
+        // refresh, rotation commit, or connection validation gate.
+        if (_isSessionRefreshing ||
+            _rotationCommitting ||
+            _isConnectValidating ||
+            _primarySerialTails.containsKey(startGen)) {
+          unawaited(deleteTask(id).then((_) {}, onError: (Object _) {}));
+          return;
+        }
         try {
           await deleteTask(id);
         } on Object {
@@ -1846,9 +4491,16 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         final existingTasks = await _runWithRouteFailover(
           expectedIdentityKey: identityKey,
           expectedGeneration: startGen,
-          action: listTasks,
+          action: () => _listTasksInternal(
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          ),
           isCancelled: isCancelled,
           isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
         );
         final match = existingTasks.where((t) => t.taskId == uploadId).toList();
         if (match.isEmpty) {
@@ -1881,7 +4533,13 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         }
         // Only retry pre-send when no active channel exists.
         if (_activeManaged == null || _activeManaged!.retired) {
-          await failoverAndReconnect();
+          await _awaitWithStop<PinnedPqChannel?>(
+            failoverAndReconnect(),
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          );
           _requireSameIdentity(identityKey, startGen);
           if (isCancelled?.call() == true) {
             throw const TransferCancelledException();
@@ -1890,11 +4548,15 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
             throw const TransferPausedException();
           }
         }
-        final init = await initChunkedUpload(
+        final init = await _initChunkedUploadInternal(
           targetPath: targetPath,
           totalBytes: totalBytes,
           chunkBytes: chunkBytes,
           expectedSha256Hex: fullSha,
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
         );
         _requireSameIdentity(identityKey, startGen);
         uploadId = init.uploadId;
@@ -1912,7 +4574,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         _requireSameIdentity(identityKey, startGen);
         if (isCancelled?.call() == true) {
           await tryDeleteTaskBestEffort(uploadId);
-          throw const TransferCancelledException();
+          throw const TransferCancelledException('传输已取消', true);
         }
         if (isPaused?.call() == true) {
           throw const TransferPausedException();
@@ -1936,17 +4598,26 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           await _runWithRouteFailover(
             expectedIdentityKey: identityKey,
             expectedGeneration: startGen,
-            action: () => uploadChunk(
+            action: () => _uploadChunkInternal(
               uploadId: uploadId,
               chunkIndex: chunkIndex,
               bytes: chunk,
               chunkSha256Hex: chunkSha,
+              isCancelled: isCancelled,
+              isPaused: isPaused,
+              registerStopListener: registerStopListener,
+              unregisterStopListener: unregisterStopListener,
             ),
             isCancelled: isCancelled,
             isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
           );
-        } on TransferCancelledException {
-          await tryDeleteTaskBestEffort(uploadId);
+        } on TransferCancelledException catch (err) {
+          if (!err.remoteCleanupAttempted) {
+            await tryDeleteTaskBestEffort(uploadId);
+            throw const TransferCancelledException('传输已取消', true);
+          }
           rethrow;
         }
         offset += chunk.length;
@@ -1955,47 +4626,76 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       }
       if (isCancelled?.call() == true) {
         await tryDeleteTaskBestEffort(uploadId);
-        throw const TransferCancelledException();
+        throw const TransferCancelledException('传输已取消', true);
       }
       if (isPaused?.call() == true) {
         throw const TransferPausedException();
       }
       // Reconcile ambiguous completeChunkedUpload POST rather than blindly replaying.
       try {
-        await completeChunkedUpload(uploadId);
+        await _completeChunkedUploadInternal(
+          uploadId,
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+        );
       } on Object catch (err) {
         _requireSameIdentity(identityKey, startGen);
         if (isCancelled?.call() == true) {
           await tryDeleteTaskBestEffort(uploadId);
-          throw const TransferCancelledException();
+          throw const TransferCancelledException('传输已取消', true);
         }
         if (isPaused?.call() == true) {
           throw const TransferPausedException();
         }
         if (!_isTransientRouteError(err)) rethrow;
-        final reconnected = await failoverAndReconnect();
+        final reconnected = await _awaitWithStop<PinnedPqChannel?>(
+          failoverAndReconnect(),
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+        );
         _requireSameIdentity(identityKey, startGen);
         if (isCancelled?.call() == true) {
           await tryDeleteTaskBestEffort(uploadId);
-          throw const TransferCancelledException();
+          throw const TransferCancelledException('传输已取消', true);
         }
         if (isPaused?.call() == true) {
           throw const TransferPausedException();
         }
         if (reconnected == null) rethrow;
-        final tasks = await listTasks();
+        final tasks = await _listTasksInternal(
+          isCancelled: isCancelled,
+          isPaused: isPaused,
+          registerStopListener: registerStopListener,
+          unregisterStopListener: unregisterStopListener,
+        );
         final stillExists = tasks.any((t) => t.taskId == uploadId);
         if (stillExists) {
           if (isCancelled?.call() == true) {
             await tryDeleteTaskBestEffort(uploadId);
-            throw const TransferCancelledException();
+            throw const TransferCancelledException('传输已取消', true);
           }
           if (isPaused?.call() == true) {
             throw const TransferPausedException();
           }
-          await completeChunkedUpload(uploadId);
+          await _completeChunkedUploadInternal(
+            uploadId,
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          );
         } else {
-          final remoteStat = await stat(targetPath);
+          final remoteStat = await _statInternal(
+            targetPath,
+            isCancelled: isCancelled,
+            isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
+          );
           if (remoteStat.sizeBytes != totalBytes ||
               remoteStat.contentSha256 == null ||
               remoteStat.contentSha256 != fullSha) {
@@ -2041,7 +4741,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   List<String> _lineageIdentityKeys(String identityKey) {
     final lineage = <String>[identityKey];
     var changed = true;
-    while (changed && lineage.length < 16) {
+    while (changed) {
       changed = false;
       for (final entry in _rotatedIdentityAliases.entries) {
         if (lineage.contains(entry.value) && !lineage.contains(entry.key)) {
@@ -2061,6 +4761,9 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     String? expectedContentSha256Hex,
     bool Function()? isCancelled,
     bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+    void Function(String sha256Hex)? onDigestEstablished,
     void Function(int transferredBytes, int totalBytes)? onProgress,
   }) async {
     final startGen = _securityGeneration;
@@ -2073,15 +4776,14 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       remotePath: remotePath,
       identityKey: identityKey,
     );
-    if (!(await staging.partFile.exists() && await staging.metaFile.exists())) {
+    if (!await staging.metaFile.exists()) {
       for (final predKey in candidateKeys.skip(1)) {
         final predStaging = downloadStagingPaths(
           targetFile: targetFile,
           remotePath: remotePath,
           identityKey: predKey,
         );
-        if (await predStaging.partFile.exists() &&
-            await predStaging.metaFile.exists()) {
+        if (await predStaging.metaFile.exists()) {
           staging = predStaging;
           stagingIdentityKey = predKey;
           break;
@@ -2101,12 +4803,83 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       await partFile.parent.create(recursive: true);
     }
 
+    // Load, validate, and latch any existing saved digest BEFORE HEAD so an
+    // early HEAD/network/stat failure cannot lose provenance on cancel/retry.
+    ({
+      String identityKey,
+      String remotePath,
+      int expectedSize,
+      bool snapshotReliable,
+      String? strongEtag,
+      String? savedSha,
+    })? savedMeta;
+    if (await metaFile.exists()) {
+      final Object? rawMeta;
+      try {
+        rawMeta = jsonDecode(await metaFile.readAsString());
+      } on Object {
+        throw const SftpMetadataException('暂存下载元数据损坏，已拒绝继续下载以防绕过校验');
+      }
+      if (rawMeta is! Map<String, dynamic>) {
+        throw const SftpMetadataException('暂存下载元数据格式异常，已拒绝继续下载以防绕过校验');
+      }
+      final metaIdentity = rawMeta['identity_key'];
+      final metaPath = rawMeta['remote_path'];
+      final metaSize = rawMeta['expected_size'];
+      final metaReliable = rawMeta['snapshot_reliable'];
+      final metaEtag = rawMeta['strong_etag'];
+      if (metaIdentity is! String ||
+          metaIdentity.isEmpty ||
+          metaPath is! String ||
+          metaPath.isEmpty ||
+          metaSize is! int ||
+          metaSize < 0 ||
+          metaReliable is! bool ||
+          (metaEtag != null && (metaEtag is! String || metaEtag.isEmpty))) {
+        throw const SftpMetadataException('暂存下载元数据字段异常，已拒绝继续下载以防绕过校验');
+      }
+      final savedShaRaw = rawMeta['content_sha256'];
+      String? savedShaStr;
+      if (savedShaRaw != null) {
+        if (savedShaRaw is! String) {
+          throw const SftpMetadataException('暂存下载元数据摘要格式异常，已拒绝继续下载以防绕过校验');
+        }
+        final normalized = savedShaRaw.trim().toLowerCase();
+        if (normalized.isEmpty || !_hex64Pattern.hasMatch(normalized)) {
+          throw const SftpMetadataException('暂存下载元数据摘要格式异常，已拒绝继续下载以防绕过校验');
+        }
+        savedShaStr = normalized;
+      }
+      savedMeta = (
+        identityKey: metaIdentity,
+        remotePath: metaPath,
+        expectedSize: metaSize,
+        snapshotReliable: metaReliable,
+        strongEtag: metaEtag as String?,
+        savedSha: savedShaStr,
+      );
+      if (metaIdentity != stagingIdentityKey || metaPath != remotePath) {
+        throw const SftpMetadataException('暂存下载元数据身份或路径不匹配，已拒绝继续下载以防绕过校验');
+      }
+      if (savedShaStr != null) {
+        onDigestEstablished?.call(savedShaStr);
+      }
+    }
+
     final initialStat = await _runWithRouteFailover(
       expectedIdentityKey: identityKey,
       expectedGeneration: startGen,
-      action: () => stat(remotePath),
+      action: () => _statInternal(
+        remotePath,
+        isCancelled: isCancelled,
+        isPaused: isPaused,
+        registerStopListener: registerStopListener,
+        unregisterStopListener: unregisterStopListener,
+      ),
       isCancelled: isCancelled,
       isPaused: isPaused,
+      registerStopListener: registerStopListener,
+      unregisterStopListener: unregisterStopListener,
     );
     final initialSize = initialStat.sizeBytes;
     if (initialSize == null || initialSize < 0) {
@@ -2140,42 +4913,57 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     }
     var offset = 0;
 
-    if (await partFile.exists() && await metaFile.exists()) {
-      try {
-        final meta =
-            jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
-        final sameIdentity = meta['identity_key'] == stagingIdentityKey;
-        final samePath = meta['remote_path'] == remotePath;
-        final sameSize = meta['expected_size'] == totalSize;
-        final sameMode = meta['snapshot_reliable'] == snapshotReliable;
-        final sameStrong = snapshotReliable &&
-            trackedEtag != null &&
-            meta['strong_etag'] == trackedEtag;
-        final sameWeakSha = !snapshotReliable &&
-            trackedSha256 != null &&
-            meta['content_sha256'] == trackedSha256;
-        final savedSha = meta['content_sha256'];
-        final savedShaStr = savedSha is String && savedSha.isNotEmpty
-            ? savedSha.toLowerCase()
-            : null;
-        final shaCompatible = trackedSha256 == null ||
-            savedShaStr == null ||
-            savedShaStr == trackedSha256;
-        final existingLen = await partFile.length();
-        if (sameIdentity &&
-            samePath &&
-            sameSize &&
-            sameMode &&
-            shaCompatible &&
-            (sameStrong || sameWeakSha) &&
-            existingLen > 0 &&
-            existingLen < totalSize) {
-          trackedSha256 ??= savedShaStr;
+    if (savedMeta != null) {
+      final sameIdentity = savedMeta.identityKey == stagingIdentityKey;
+      final samePath = savedMeta.remotePath == remotePath;
+      final sameSize = savedMeta.expectedSize == totalSize;
+      final sameMode = savedMeta.snapshotReliable == snapshotReliable;
+      final sameStrong = snapshotReliable &&
+          trackedEtag != null &&
+          savedMeta.strongEtag == trackedEtag;
+      final savedShaStr = savedMeta.savedSha;
+      final sameWeakSha = !snapshotReliable &&
+          trackedSha256 != null &&
+          savedShaStr == trackedSha256;
+      if (sameIdentity && samePath && sameMode && sameStrong && !sameSize) {
+        throw const SftpMetadataException('远端文件在同一强 ETag 下返回不一致的文件大小，已中止下载');
+      }
+      if (sameIdentity && samePath && savedShaStr != null) {
+        if (trackedSha256 == null) {
+          // Reconcile established digest provenance BEFORE any staging reset or
+          // partial-file length query so contradictions always fail closed.
+          if (!sameMode || !sameSize || (!sameStrong && !sameWeakSha)) {
+            throw const SftpMetadataException('远端文件已变更且缺失新的 SHA-256 摘要，已中止下载');
+          }
+          trackedSha256 = savedShaStr;
+        } else if (sameMode && sameStrong && savedShaStr != trackedSha256) {
+          throw const SftpMetadataException('远端文件在同一强 ETag 下声明了冲突的 SHA-256 摘要，已中止下载');
+        }
+      }
+      final shaCompatible = trackedSha256 == null ||
+          savedShaStr == null ||
+          savedShaStr == trackedSha256;
+      if (sameIdentity &&
+          samePath &&
+          sameSize &&
+          sameMode &&
+          shaCompatible &&
+          (sameStrong || sameWeakSha)) {
+        final int existingLen;
+        try {
+          existingLen = await partFile.exists() ? await partFile.length() : 0;
+        } on Object {
+          throw const SftpMetadataException('无法读取暂存文件大小，已拒绝继续下载以防绕过校验');
+        }
+        if (existingLen > 0 && existingLen < totalSize) {
           offset = existingLen;
         }
-      } on Object {
-        offset = 0;
       }
+    }
+
+    // Only publish the HEAD/reconciled digest AFTER staging reconciliation succeeds.
+    if (trackedSha256 != null && _hex64Pattern.hasMatch(trackedSha256)) {
+      onDigestEstablished?.call(trackedSha256);
     }
 
     // Reject symlink targets for staging `.part` and `.meta.json.tmp` files.
@@ -2227,14 +5015,21 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           res = await _runWithRouteFailover(
             expectedIdentityKey: identityKey,
             expectedGeneration: startGen,
-            action: () => readRange(
+            action: () => _readRangeInternal(
               path: remotePath,
               offset: offset,
               length: want,
               ifRange: sendIfRange,
+              lane: _ChannelLane.bulkTransfer,
+              isCancelled: isCancelled,
+              isPaused: isPaused,
+              registerStopListener: registerStopListener,
+              unregisterStopListener: unregisterStopListener,
             ),
             isCancelled: isCancelled,
             isPaused: isPaused,
+            registerStopListener: registerStopListener,
+            unregisterStopListener: unregisterStopListener,
           );
         } on TransferCancelledException {
           await raf.close();
@@ -2269,19 +5064,6 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         final shaDrifted =
             (!res.snapshotReliable && resSha != trackedSha256) ||
             (resSha != null && trackedSha256 != null && resSha != trackedSha256);
-        if (resSha != null &&
-            trackedSha256 == null &&
-            _hex64Pattern.hasMatch(resSha)) {
-          trackedSha256 = resSha;
-          await _writeMetaAtomic(metaFile, <String, Object?>{
-            'remote_path': remotePath,
-            'expected_size': totalSize,
-            'strong_etag': trackedEtag,
-            'content_sha256': trackedSha256,
-            'snapshot_reliable': snapshotReliable,
-            'identity_key': stagingIdentityKey,
-          });
-        }
         final sizeChanged =
             res.totalSizeBytes != null && res.totalSizeBytes != totalSize;
         final fullReset =
@@ -2297,19 +5079,56 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
           if (resetCount > maxResets) {
             throw const SftpMetadataException('远端文件在下载期间反复变更，超过安全重置上限');
           }
+          final prevSnapshotReliable = snapshotReliable;
+          final prevTrackedEtag = trackedEtag;
+          final prevTrackedSha256 = trackedSha256;
+          final prevTotalSize = totalSize;
+          final resStrongEtag = res.snapshotReliable ? res.strongEtag : null;
+          final resNormalizedSha = res.contentSha256?.trim().toLowerCase();
+          final hasResSha =
+              resNormalizedSha != null && resNormalizedSha.isNotEmpty;
+          final sameStrongEtag = res.snapshotReliable == prevSnapshotReliable &&
+              res.snapshotReliable &&
+              prevTrackedEtag != null &&
+              resStrongEtag == prevTrackedEtag;
+          if (sameStrongEtag &&
+              res.totalSizeBytes != null &&
+              res.totalSizeBytes != prevTotalSize) {
+            throw const SftpMetadataException('远端文件在同一强 ETag 下返回不一致的文件大小，已中止下载');
+          }
+          final String? nextTrackedSha256;
+          if (immutableCallerSha != null) {
+            if (hasResSha && resNormalizedSha != immutableCallerSha) {
+              throw const SftpMetadataException('远端文件版本已变更且摘要与预期不符，已中止下载');
+            }
+            nextTrackedSha256 = immutableCallerSha;
+          } else if (hasResSha) {
+            if (!_hex64Pattern.hasMatch(resNormalizedSha)) {
+              throw const SftpMetadataException('远端文件响应摘要格式异常，已中止下载');
+            }
+            nextTrackedSha256 = resNormalizedSha;
+          } else if (prevTrackedSha256 != null) {
+            if (sameStrongEtag) {
+              // Preserve the established digest across same-version resets when
+              // the server omits X-Content-SHA256 on the restarted response.
+              nextTrackedSha256 = prevTrackedSha256;
+            } else {
+              // Never drop an established digest on a reset into a digest-free
+              // response (e.g. changed ETag or weak-to-strong transition).
+              throw const SftpMetadataException('远端文件已变更且缺失新的 SHA-256 摘要，已中止下载');
+            }
+          } else {
+            nextTrackedSha256 = null;
+          }
           await raf.close();
           raf = await partFile.open(mode: FileMode.write);
           offset = 0;
           snapshotReliable = res.snapshotReliable;
-          trackedEtag = snapshotReliable ? res.strongEtag : null;
-          if (immutableCallerSha != null) {
-            if (res.contentSha256 != null &&
-                res.contentSha256!.toLowerCase() != immutableCallerSha) {
-              throw const SftpMetadataException('远端文件版本已变更且摘要与预期不符，已中止下载');
-            }
-            trackedSha256 = immutableCallerSha;
-          } else {
-            trackedSha256 = res.contentSha256;
+          trackedEtag = resStrongEtag;
+          trackedSha256 = nextTrackedSha256;
+          if (nextTrackedSha256 != null &&
+              _hex64Pattern.hasMatch(nextTrackedSha256)) {
+            onDigestEstablished?.call(nextTrackedSha256);
           }
           if (res.totalSizeBytes != null && res.totalSizeBytes! >= 0) {
             totalSize = res.totalSizeBytes!;
@@ -2335,6 +5154,23 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
             }
           }
           continue;
+        }
+
+        // Only latch and persist a newly learned chunk digest AFTER version,
+        // size, and reset eligibility checks have succeeded.
+        if (resSha != null &&
+            trackedSha256 == null &&
+            _hex64Pattern.hasMatch(resSha)) {
+          trackedSha256 = resSha;
+          onDigestEstablished?.call(resSha);
+          await _writeMetaAtomic(metaFile, <String, Object?>{
+            'remote_path': remotePath,
+            'expected_size': totalSize,
+            'strong_etag': trackedEtag,
+            'content_sha256': trackedSha256,
+            'snapshot_reliable': snapshotReliable,
+            'identity_key': stagingIdentityKey,
+          });
         }
 
         final chunkBytes = res.requireBytes();
@@ -2371,8 +5207,9 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
       if (trackedSha256 != null && _hex64Pattern.hasMatch(trackedSha256)) {
         final actualSha = await _computeFileSha256Streaming(partFile);
         if (actualSha != trackedSha256.toLowerCase()) {
+          // Keep metaFile intact so retrying the same version retains the
+          // established digest even when subsequent HEAD/GET omit X-Content-SHA256.
           if (await partFile.exists()) await partFile.delete();
-          if (await metaFile.exists()) await metaFile.delete();
           throw const SftpMetadataException('下载文件 SHA-256 校验失败，已清理损坏临时文件');
         }
       }
@@ -2410,6 +5247,7 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
     String? expectedContentSha256,
   }) async {
     _requireChannel();
+    var usedInitialProbe = false;
     final reg = await _loopbackProxy.registerStream(
       remotePath: remotePath,
       filename: filename,
@@ -2423,13 +5261,21 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
         required int offset,
         required int length,
         String? ifRange,
-      }) =>
-          readRange(
-        path: remotePath,
-        offset: offset,
-        length: length,
-        ifRange: ifRange,
-      ),
+      }) {
+        final lane = (!usedInitialProbe && offset == 0)
+            ? _ChannelLane.control
+            : _ChannelLane.bulkTransfer;
+        if (offset == 0) {
+          usedInitialProbe = true;
+        }
+        return _readRangeInternal(
+          path: remotePath,
+          offset: offset,
+          length: length,
+          ifRange: ifRange,
+          lane: lane,
+        );
+      },
     );
     return GatewayPreviewStreamHandle(
       token: reg.token,
@@ -2468,8 +5314,24 @@ final class PqcDriveGatewayAdapter implements DriveGatewayAdapter {
   }
 
   @override
-  Future<List<ServerTaskRecord>> listTasks() =>
-      _listJson('/drive/v1/tasks', 'tasks', '获取未完成任务列表', ServerTaskRecord.fromJson);
+  Future<List<ServerTaskRecord>> listTasks() => _listTasksInternal();
+
+  Future<List<ServerTaskRecord>> _listTasksInternal({
+    bool Function()? isCancelled,
+    bool Function()? isPaused,
+    void Function(void Function() listener)? registerStopListener,
+    void Function(void Function() listener)? unregisterStopListener,
+  }) =>
+      _listJson(
+        '/drive/v1/tasks',
+        'tasks',
+        '获取未完成任务列表',
+        ServerTaskRecord.fromJson,
+        isCancelled: isCancelled,
+        isPaused: isPaused,
+        registerStopListener: registerStopListener,
+        unregisterStopListener: unregisterStopListener,
+      );
 
   @override
   Future<void> pauseTask(String taskId) =>

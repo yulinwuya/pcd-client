@@ -327,7 +327,7 @@ class _DrivePageState extends ConsumerState<DrivePage> {
 
   bool _hasTaskUsingTreeUri(String treeUri) {
     return ref.read(transferControllerProvider).any(
-          (t) => t.isActive && t.destinationTreeUri == treeUri,
+          (t) => t.isActionableLocal && t.destinationTreeUri == treeUri,
         );
   }
 

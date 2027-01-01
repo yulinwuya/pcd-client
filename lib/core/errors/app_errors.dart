@@ -55,7 +55,12 @@ final class InvalidRemotePathException extends CloudDriveException {
 }
 
 final class TransferCancelledException extends CloudDriveException {
-  const TransferCancelledException([super.message = '传输已取消']) ;
+  const TransferCancelledException([
+    super.message = '传输已取消',
+    this.remoteCleanupAttempted = false,
+  ]);
+
+  final bool remoteCleanupAttempted;
 }
 
 final class TransferPausedException extends CloudDriveException {

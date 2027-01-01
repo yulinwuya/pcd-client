@@ -115,7 +115,8 @@ final class MethodChannelDirectTunnelBridge implements DirectTunnelBridge {
     required Duration timeout,
   }) async {
     try {
-      final result = await _channel.invokeMapMethod<String, dynamic>(
+      final invokeTimeout = timeout + const Duration(seconds: 2);
+      final invokeFuture = _channel.invokeMapMethod<String, dynamic>(
         'openDirectTunnel',
         <String, Object>{
           'host': host,
@@ -124,6 +125,27 @@ final class MethodChannelDirectTunnelBridge implements DirectTunnelBridge {
           'timeoutMs': timeout.inMilliseconds.clamp(150, 30000),
         },
       );
+      final Map<String, dynamic>? result;
+      try {
+        result = await invokeFuture.timeout(invokeTimeout);
+      } on TimeoutException catch (err) {
+        unawaited(
+          invokeFuture.then((lateResult) async {
+            final lateId = lateResult?['tunnelId'] as String?;
+            if (lateId != null && lateId.isNotEmpty) {
+              try {
+                await _channel.invokeMethod<void>('closeDirectTunnel', lateId);
+              } on Object {
+                // Best-effort cleanup of late bridge tunnel.
+              }
+            }
+          }, onError: (Object _) {}),
+        );
+        throw ConnectionFailedException(
+          '物理网卡直连桥响应超时（$host:$port）',
+          cause: err,
+        );
+      }
       if (result == null) {
         return null;
       }

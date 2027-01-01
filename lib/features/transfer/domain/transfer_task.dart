@@ -80,6 +80,14 @@ final class TransferTask {
       status == TransferStatus.failed ||
       status == TransferStatus.cancelled;
 
+  /// Entries shown in the local actionable queue (`queued`, `running`,
+  /// `paused`, and `failed` awaiting retry or cancellation).
+  bool get isActionableLocal => isActive || status == TransferStatus.failed;
+
+  /// Terminal local history entries (`completed` and `cancelled`).
+  bool get isHistoryRecord =>
+      status == TransferStatus.completed || status == TransferStatus.cancelled;
+
   TransferTask copyWith({
     String? fileName,
     String? localPath,
@@ -97,6 +105,7 @@ final class TransferTask {
     bool clearServerUploadId = false,
     String? uploadSourceSha256Hex,
     bool clearUploadSourceSha256 = false,
+    String? expectedContentSha256Hex,
     String? destinationDisplayName,
   }) {
     return TransferTask(
@@ -120,7 +129,8 @@ final class TransferTask {
       uploadSourceSha256Hex: clearUploadSourceSha256
           ? null
           : (uploadSourceSha256Hex ?? this.uploadSourceSha256Hex),
-      expectedContentSha256Hex: expectedContentSha256Hex,
+      expectedContentSha256Hex:
+          expectedContentSha256Hex ?? this.expectedContentSha256Hex,
       destinationTreeUri: destinationTreeUri,
       destinationDisplayName:
           destinationDisplayName ?? this.destinationDisplayName,

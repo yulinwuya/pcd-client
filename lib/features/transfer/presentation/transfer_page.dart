@@ -44,9 +44,11 @@ class _TransferPageState extends ConsumerState<TransferPage> {
   @override
   Widget build(BuildContext context) {
     final tasks = ref.watch(transferControllerProvider);
-    final active = tasks.where((t) => t.isActive).toList(growable: false);
-    final finished = tasks.where((t) => t.isFinished).toList(growable: false);
-    final hasCompleted = tasks.any((t) => t.status == TransferStatus.completed);
+    final active =
+        tasks.where((t) => t.isActionableLocal).toList(growable: false);
+    final finished =
+        tasks.where((t) => t.isHistoryRecord).toList(growable: false);
+    final hasHistory = tasks.any((t) => t.isHistoryRecord);
 
     return DefaultTabController(
       length: 3,
@@ -77,12 +79,13 @@ class _TransferPageState extends ConsumerState<TransferPage> {
               onPressed: () => setState(() => _serverRefreshSignal++),
               icon: const Icon(Icons.refresh_rounded),
             ),
-            if (hasCompleted)
+            if (hasHistory)
               TextButton(
+                key: const Key('clear_history_tasks_button'),
                 onPressed: () => ref
                     .read(transferControllerProvider.notifier)
                     .clearCompleted(),
-                child: const Text('清理已完成'),
+                child: const Text('清理记录'),
               ),
           ],
           bottom: TabBar(
@@ -105,7 +108,7 @@ class _TransferPageState extends ConsumerState<TransferPage> {
             ServerTasksView(refreshSignal: _serverRefreshSignal),
             _TransferTaskList(
               tasks: finished,
-              emptyText: '暂无已完成的传输记录',
+              emptyText: '暂无已完成或已取消的传输记录',
             ),
           ],
         ),
@@ -215,11 +218,18 @@ class _TransferTaskList extends ConsumerWidget {
                         onPressed: () => controller.retryOrResumeTask(task.id),
                         icon: const Icon(Icons.play_arrow_rounded),
                       ),
-                    if (task.isActive)
+                    if (task.isActionableLocal)
                       IconButton(
                         tooltip: '取消',
                         onPressed: () => controller.cancelTask(task.id),
                         icon: const Icon(Icons.close_rounded),
+                      ),
+                    if (task.isHistoryRecord)
+                      IconButton(
+                        key: Key('remove_history_task_${task.id}'),
+                        tooltip: '移除记录',
+                        onPressed: () => controller.removeHistoryTask(task.id),
+                        icon: const Icon(Icons.delete_outline_rounded),
                       ),
                   ],
                 ),

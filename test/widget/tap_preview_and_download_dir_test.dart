@@ -35,6 +35,7 @@ final class _FakeDownloadDirectoryBridge implements DownloadDirectoryBridge {
   DownloadDestination? nextDestination;
   int pickCalls = 0;
   Object? exportError;
+  final List<String> releasedTreeUris = <String>[];
 
   @override
   Future<DownloadDestination?> pickDirectory({String? initialTreeUri}) async {
@@ -60,7 +61,9 @@ final class _FakeDownloadDirectoryBridge implements DownloadDirectoryBridge {
   Future<void> cancelExport(String exportId) async {}
 
   @override
-  Future<void> releaseTreeUri(String treeUri) async {}
+  Future<void> releaseTreeUri(String treeUri) async {
+    releasedTreeUris.add(treeUri);
+  }
 }
 
 DevicePqcKeyBundle _testPqcBundle(int seedByte) {
@@ -438,5 +441,81 @@ void main() {
     }
     expect(container.read(transferControllerProvider).single.status,
         TransferStatus.cancelled);
+  });
+
+  testWidgets(
+      'switching default download tree keeps treeUri grant needed by failed SAF task',
+      (tester) async {
+    tester.view.physicalSize = const Size(420, 880);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const treeX =
+        'content://com.android.externalstorage.documents/tree/primary%3ADirX';
+    const treeY =
+        'content://com.android.externalstorage.documents/tree/primary%3ADirY';
+    dirBridge.exportError = PlatformException(
+      code: 'EXPORT_FAILED',
+      message: 'temporary write failure',
+    );
+    final container = await _createContainer(
+      identity: identity,
+      gateway: gateway,
+      dirBridge: dirBridge,
+      previewCache: previewCache,
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+          home: CloudDriveRootShell(
+            autoConnectOnReady: true,
+            enableShareIntentListener: false,
+            enableConnectivityMonitor: false,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final entry = RemoteFileEntry(
+      name: 'app.apk',
+      fullPath: '/app.apk',
+      isDirectory: false,
+      sizeBytes: apkBytes.length,
+    );
+    await tester.runAsync(() async {
+      await container.read(settingsRepositoryProvider).saveLastDownloadTreeUri(treeX);
+      await container.read(transferControllerProvider.notifier).enqueueDownload(
+            entry,
+            destination: const DownloadDestination(
+              uriOrPath: treeX,
+              displayName: 'DirX',
+              isSafTree: true,
+            ),
+          );
+    });
+    await _waitForFinishedTasks(tester, container, 1);
+    expect(container.read(transferControllerProvider).single.status,
+        TransferStatus.failed);
+
+    // Trigger another download selecting treeY; treeX must stay granted for retry.
+    dirBridge.nextDestination = const DownloadDestination(
+      uriOrPath: treeY,
+      displayName: 'DirY',
+      isSafTree: true,
+    );
+    await tester.tap(find.text('app.apk').first);
+    await tester.pumpAndSettle();
+    final primaryBtn = find.descendant(
+      of: find.byType(FileInspectorPanel),
+      matching: find.widgetWithText(FilledButton, '下载到本地'),
+    );
+    await tester.tap(primaryBtn);
+    await _waitForFinishedTasks(tester, container, 2);
+    expect(dirBridge.releasedTreeUris, isNot(contains(treeX)));
   });
 }

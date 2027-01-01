@@ -263,6 +263,7 @@ void main() {
           'remote_path': '/swap.bin',
           'expected_size': replacement.length,
           'strong_etag': '"v1-stale-etag"',
+          'snapshot_reliable': true,
           'identity_key': snap.identityKey,
         }),
         flush: true,
